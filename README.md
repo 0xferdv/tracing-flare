@@ -1,19 +1,78 @@
-# tracing-flare
+<h1 align="center">tracing-flare</h1>
 
-tracing-flare 是一个纯 Rust 日志库，以 `tracing` 事件为输入，以 `tracing-subscriber`
-Layer 组合，内置有界队列、单 writer、文件 sink、轮转和压缩。它不依赖 Python、PyO3 或
-`tracing-appender`。
+<p align="center">Tracing-native Rust logging · bounded queue · rotation · compression · JSON Lines · health</p>
 
-## 特性
+<p align="center">
+  <a href="https://crates.io/crates/tracing-flare">
+    <img src="https://img.shields.io/crates/v/tracing-flare.svg" alt="crates.io">
+  </a>
+  <a href="https://docs.rs/tracing-flare">
+    <img src="https://img.shields.io/docsrs/tracing-flare" alt="docs.rs">
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT">
+  </a>
+  <img src="https://img.shields.io/badge/rust-1.82%2B-orange.svg" alt="Rust 1.82+">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg" alt="Platform">
+</p>
 
-- tracing 原生：实现 `Layer`，可以与 `EnvFilter`、`fmt`、OpenTelemetry 等 layer 组合。
-- 非阻塞生产路径：事件线程只做过滤、格式化和有界入队，文件 I/O 由 writer 线程完成。
-- 资源有界：队列同时限制记录数和估算字节数，单批、单条记录、压缩并发和分片数量都有上限。
-- 可观测：健康快照提供入队、写出、丢弃、队列占用、轮转、压缩和 sink 错误计数。
-- 安全默认值：限制路径字符、Unix 下使用 0700/0600、默认不跟随日志符号链接、转义控制字符。
-- 可选的异步友好设计：event 路径不打开文件、不等待 writer；显式 flush 和 shutdown 提供屏障。
+<p align="center">
+  <strong>English</strong> · <a href="README.zh.md">简体中文</a>
+</p>
 
-## 安装
+Rust logging usually formats and writes records on the calling thread, either directly
+or through a blocking appender. A slow disk, a rotation, or a compression job then shows
+up as latency in the code that logs. tracing-flare implements a `tracing_subscriber`
+`Layer` that moves records into a bounded queue; a writer thread per service owns the
+file handles and performs batching, rotation, compression, and retention in the
+background.
+
+The producer path only filters, formats, and enqueues — it never opens a file or takes a
+sink lock. On one thread, the default text path sustains about 1.2–1.7M records/s, and
+the batch API (`log_many`) reaches 12–17M records/s. The crate is pure Rust, with no
+Python, PyO3, or `tracing-appender` dependency.
+
+## ✨ Features
+
+- **Tracing-native `Layer`**: compose with `EnvFilter`, `fmt`, and OpenTelemetry layers in
+  the same registry. Use `install()` for a process-wide subscriber or `build()` to embed
+  the layer in an existing one.
+- **Producers never touch disk**: the event thread filters the level, collects spans and
+  fields, formats the record, and enqueues it. Each service has its own bounded queue and
+  writer thread.
+- **Bounded queues**: `queue_size` limits records and `max_queued_bytes` limits estimated
+  bytes. `overflow` drops new records and counts them, or blocks for a bounded duration on
+  direct engine calls. `rate_limit` caps records per second.
+- **Batch paths for throughput**: `log_many` accepts preformatted records and
+  `log_preformatted_block` accepts up to 8 MiB of already-joined lines, bypassing tracing
+  dispatch and templates.
+- **Rotation and compression**: rotate at midnight, hourly, minutely, or by size. Keep a
+  fixed number of archives; gzip, zstd, and lz4 compress them on background threads with
+  bounded concurrency.
+- **Sync and async facade**: `Logger::get_logger` returns a cached, per-name facade with
+  `info` / `warn` / `error` / `critical` and async `a*` variants that emit on first poll.
+- **JSON Lines**: the `json` feature turns each record into one JSON object with level,
+  service, target, message, thread, and optional caller fields.
+- **Observability and safety**: health snapshots with queue, drop-reason, and per-sink
+  counters; path validation; Unix `0700`/`0600`; `O_NOFOLLOW` by default; control-character
+  escaping; instance locking and fork handling.
+- **Optional Python-style hierarchy**: `python-hierarchy` adds parent/effective levels,
+  handler propagation, and per-logger handlers on top of the default name registry.
+
+## 🚀 Quick Start
+
+### Requirements
+
+- Rust 1.82+ (MSRV). The repository's committed toolchain for development, tests, and
+  benchmarks is Rust 1.100.
+- Windows and Unix targets. The crate uses standard library I/O plus `libc` on Unix and
+  `windows-sys` on Windows.
+- Default features are empty. Compression codecs, JSON Lines, serde snapshots, the
+  Python-style hierarchy, appender compatibility, and mimalloc are all opt-in.
+- Nothing global is installed implicitly: no subscriber, allocator, or signal handler.
+  `FlareConfig::install` and the `mimalloc` feature are explicit choices.
+
+### Install
 
 ```toml
 [dependencies]
@@ -22,18 +81,23 @@ tracing-subscriber = { version = "0.3", features = ["registry", "std"] }
 tracing-flare = "0.1"
 ```
 
-如果在本地开发，也可以使用 path 依赖：
+Or with Cargo:
+
+```bash
+cargo add tracing-flare
+```
+
+For local development, a path dependency works too:
 
 ```toml
 tracing-flare = { path = "../tracing-flare" }
 ```
 
-## 快速开始
+### Minimal example
 
-### 使用生产预设
-
-`Logger::init_production` 安装全局 subscriber，并允许 `Logger::get_logger(name)`
-按名称创建和复用 logger：
+`Logger::init_production` is the shortest path: it installs a global subscriber with the
+production template and enables dynamic services created through
+`Logger::get_logger(name)`.
 
 ```rust
 use tracing_flare::Logger;
@@ -43,114 +107,144 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let log = Logger::get_logger("billing");
     log.info("order created");
-    log.warn("inventory is low");
+    log.warning("inventory is low: 3 left");
 
     Ok(())
 }
 ```
 
-guard 必须存活到进程退出。guard 被 drop 时会 flush 并关闭所有 writer。第一次
-`get_logger("billing")` 会创建 `logs/billing/billing.log` 和对应的错误日志文件；
-后续同名调用返回同一个缓存对象。
+The guard must live until the process exits. Dropping it flushes and closes every writer.
+The first `get_logger("billing")` call creates `logs/billing/billing.log` and its error
+file; later calls with the same name return the cached facade.
 
-### 配置单个 service
+```text
+logs/billing/billing.log        # < ERROR
+logs/billing/billing_error.log  # >= ERROR
+```
+
+With `name_as_folder(false)` and `folder("services")`, files land at
+`logs/services/billing.log` instead.
+
+### Everyday calls
+
+Use the `flare_*` macros when the target is known at compile time, and the `Logger`
+facade when the name is dynamic:
 
 ```rust
-use tracing_flare::{flare_info, FlareConfig, FlareLevel, FlareRotation, ServiceConfig};
+use tracing_flare::{flare_error, flare_info, flare_warn, Logger};
+
+flare_info!(target: "billing", order = 42, "order created");
+flare_warn!(target: "billing", "inventory low: {}", 3);
+flare_error!(target: "billing", "charge failed");
+
+let log = Logger::get_logger("billing");
+log.info("order created");
+log.warning("inventory is low");
+log.critical("payment gateway is down");
+```
+
+`flare_*` accepts the full `tracing` event syntax (`target:`, fields, format arguments).
+`critical` and `flare_critical!` are Flare extensions: tracing has no CRITICAL level, so
+the library emits an ERROR event with `flare_level = "CRITICAL"` and restores it in the
+layer.
+
+### Recommended setups
+
+- **Regular services**: `Logger::init_production("logs")`, then
+  `Logger::get_logger("api")`. This uses the production template with size rotation and a
+  bounded dynamic-service queue.
+- **High throughput**: keep the normal calls on the hot path, and use `log_many` or
+  `log_preformatted_block` for batches. A simple `"%(message)s"` template also removes
+  formatting cost.
+- **Async services**: `Logger::get_logger(...)` plus `ainfo` / `awarn` / `aerror`. The
+  event is emitted on first poll and never blocks the executor.
+- **Low-latency visibility**: apply `ServiceConfig::low_latency()` — flush after each
+  batch with an 8 KiB buffer.
+- **Audit logs**: apply `ServiceConfig::durable()` — flush and fsync after each batch.
+  Monitor `drop_reasons` because persistence increases write latency.
+- **Embedding**: `FlareConfig::build()` returns `(FlareLayer, FlareGuard)` without
+  touching the global subscriber.
+
+## 📚 Guide
+
+### Configuration
+
+`FlareConfig` is the root builder. It owns the base path, the text template, the default
+fallback service, explicit services, the unknown-target policy, and the dynamic-service
+limit. `build()` validates templates, paths, and rotation settings before any writer
+starts; `install()` additionally sets the global subscriber.
+
+`ServiceConfig` is the conservative configuration; `LoggerConfig` is the production
+template. Either can be passed to `FlareConfig::service`.
+
+| Field | Default | Purpose |
+|---|---|---|
+| `name` | required | Service name, directory name, file stem, and default target |
+| `target` | same as `name` | tracing target prefix used for routing |
+| `level` | `Info` | Service threshold |
+| `rotation` | `Never` | Midnight, hourly, minutely, or size rotation |
+| `compression` | `None` | gzip / zstd / lz4; requires rotation |
+| `files` / `console` | `true` / `false` | File sinks and stderr output |
+| `name_as_folder` / `folder` | `true` / `None` | Directory layout |
+| `queue_size` | `65_536` | Record budget per queue |
+| `max_queued_bytes` | `queue_size × 256` | Estimated-byte budget |
+| `flush_each` | `true` | Flush after each writer batch |
+| `file_buffer_size` | `64 KiB` | `BufWriter` capacity |
+| `sync_on_flush` / `sync_each_batch` | `false` / `false` | fsync on explicit flush / every batch |
+| `overflow` | `Drop` | Drop new records, or block up to a duration |
+| `rate_limit` | `None` | Per-second enqueue cap |
+| `shards` | `1` | Parallel writers, queues, and files (maximum 16) |
+| `instance_lock` | `false` | Single-instance lock file |
+| `follow_symlinks` | `false` | Allow log paths to follow symbolic links |
+| `backtrace_on_error` | `false` | Capture a backtrace for ERROR and CRITICAL |
+
+`LoggerConfig::new` provides production defaults: a 262,144-record queue, a 256 KiB file
+buffer, 128 MiB × 10 size rotation, `flush_each = false`, and zstd compression when the
+`compression-zstd` feature is enabled. Every field can be overridden before building:
+
+```rust
+use tracing_flare::{FlareConfig, FlareLevel, FlareRotation, LoggerConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _guard = FlareConfig::new()
         .base_path("logs")
-        .rotation(FlareRotation::daily(7))
         .service(
-            ServiceConfig::new("billing")
-                .target("billing")
-                .level(FlareLevel::Info)
-                .console(true),
+            LoggerConfig::new("billing")
+                .level(FlareLevel::Debug)
+                .queue_size(512 * 1024)
+                .rotation(FlareRotation::size(256 * 1024 * 1024, 10)),
         )
         .install()?;
-
-    flare_info!(target: "billing", order = 42, "order created");
     Ok(())
 }
 ```
 
-`install()` 会设置进程级 subscriber。这个示例会写入 `logs/billing/billing.log`，
-错误级别写入 `logs/billing/billing_error.log`，同时输出到 stderr。
+`flush_each` hands data to the operating system; it is not fsync. Use
+`ServiceConfig::durable()` when a crash must not lose the last batch, and
+`ServiceConfig::low_latency()` when visible latency matters more than throughput.
 
-### 嵌入现有 subscriber
+### Routing
 
-```rust
-use tracing_subscriber::prelude::*;
-use tracing_flare::{flare_info, FlareConfig, ServiceConfig};
+Every service has two names:
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (layer, guard) = FlareConfig::new()
-        .base_path("logs")
-        .service(ServiceConfig::new("app").target("app"))
-        .build()?;
-
-    let subscriber = tracing_subscriber::registry().with(layer);
-    tracing::subscriber::with_default(subscriber, || {
-        flare_info!(target: "app", "service started");
-    });
-
-    guard.flush(Some(std::time::Duration::from_secs(5)));
-    Ok(())
-}
-```
-
-`build()` 不安装全局 subscriber，适合库、测试、CLI 或已有 subscriber 的应用。
-
-## 运行模型
-
-```text
-业务线程 / async task
-  │ tracing::event! / flare_* / Logger::info
-  ▼
-FlareLayer
-  │ 路由、级别过滤、span 与字段收集、格式化
-  ▼
-有界 channel
-  │ 记录数和估算字节预算
-  ▼
-每个 service 一个 writer 线程
-  │ 批量取出，最多 512 条或 4 MiB
-  ├── 普通文件 sink（低于 ERROR）
-  ├── 错误文件 sink（ERROR 及以上）
-  ├── stderr sink（可选）
-  └── 自定义 sink
-  ▼
-轮转 → 归档 → 可选压缩 → 按 keep 清理
-```
-
-生产路径的关键约束：
-
-- 事件线程不做文件系统操作，也不获取 sink 锁。
-- 每个 service 内保持 FIFO；开启分片后，只保证单个 shard 内有序。
-- `flush` 是队列屏障，writer 处理完之前的记录后才返回。
-- 关停顺序为：拒绝新记录、等待在途生产者、排空队列、flush、close、停止 writer。
-
-## 路由
-
-每个 service 有两个用于路由的名称：
-
-| 字段 | 作用 |
+| Field | Role |
 |---|---|
-| `name` | 日志目录、文件名、健康信息和动态 logger 名 |
-| `target` | tracing target 前缀，也参与 `Logger::new(name)` 的名称匹配 |
+| `name` | Log directory, file name, health key, and dynamic logger name |
+| `target` | tracing target prefix; also participates in `Logger::new(name)` matching |
 
-路由顺序：
+Routing order:
 
-1. target 精确匹配；
-2. 按 `.`、`::`、`/` 边界前缀匹配；
-3. fallback service；
-4. `UnknownTarget::Drop`：丢弃并计入 `no_route`；
-5. `UnknownTarget::Create`：只允许通过显式 API 创建，事件路径不会做文件 I/O。
+1. Exact target match.
+2. Prefix match on `.`, `::`, or `/` boundaries.
+3. The fallback service.
+4. `UnknownTarget::Drop`: drop the event and count `no_route`.
+5. `UnknownTarget::Create`: allow explicit API calls to create a service; the event path
+   still performs no file I/O.
 
-service 名称优先于其他 service 的 target 别名，配置顺序不会改变已注册名称的路由结果。
+A service name takes precedence over another service's target alias, and configuration
+order does not change routing for already registered names.
 
-默认目录布局为：
+The default layout is:
 
 ```text
 logs/
@@ -162,12 +256,10 @@ logs/
     inventory_error.log
 ```
 
-使用 `name_as_folder(false)` 和 `folder("services")` 可以把文件放到
-`logs/services/billing.log`。
+### Logger facade
 
-## Logger API
-
-`Logger` 是同步和异步的按名称入口，事件仍然经过 tracing、Layer 和 writer：
+`Logger` is a per-name entry point for both sync and async code. Events still travel
+through tracing, the layer, and the writer.
 
 ```rust
 use tracing_flare::{FlareLevel, Logger};
@@ -183,242 +275,391 @@ log.critical("critical");
 log.fatal("fatal");
 log.log(FlareLevel::Info, "explicit level");
 
-// 异步方法在 future 首次 poll 时发出事件，不阻塞 executor。
+// Async methods emit when the future is first polled.
 // log.ainfo("async info").await;
 ```
 
-`Logger::get_logger` 和 `Logger::get_handler` 使用进程级注册表，同一个名称返回同一个
-对象。`Logger::new(name)` 不进入注册表，适合明确知道 service 已存在的场景。
-注册表最多缓存 65,536 个名称，超出后返回未缓存的 facade，避免名称增长造成无界内存占用。
+- `get_logger` and `get_handler` use a process-wide registry, so the same name returns the
+  same object. The registry caches at most 65,536 names; beyond that it returns an
+  uncached facade to keep memory bounded.
+- `Logger::new(name)` never enters the registry and never creates a service. Use it only
+  when the service already exists.
+- `get_logger` ignores creation errors; `try_get_logger` returns them.
+- Sync methods use `#[track_caller]` to record the caller's file and line. `module_chain`
+  is derived from the source path; for exact `module_path!` behavior, use the `flare_*`
+  macros or native `tracing` macros.
 
-默认文本格式：
+The default text format is:
 
 ```text
 [%(asctime)s-%(msecs)03d] [%(process)d:%(thread)d] [%(module_chain)s::%(lineno)d::%(levelname)s] > %(message)s
 ```
 
-`Logger` 使用 `#[track_caller]` 获取业务调用点的文件与行号。`module_chain` 从源文件路径
-推导；需要与 `module_path!` 完全一致时，使用 `flare_*` 或原生 `tracing` 宏。
+Supported template fields include `asctime`, `msecs`, `process`, `processName`, `thread`,
+`threadName`, `module_chain`, `lineno`, `levelname`, `levelno`, `message`, `name`,
+`filename`, `module`, `pathname`, `funcName`, `created`, `relativeCreated`, and
+`taskName`. Unknown fields and invalid conversions fail at build time.
 
-### 动态服务
+### Dynamic services
+
+`UnknownTarget::Create` lets startup or low-frequency management code open services by
+name; the event path never creates files automatically.
 
 ```rust
 use tracing_subscriber::prelude::*;
 use tracing_flare::{FlareConfig, UnknownTarget};
 
-let (layer, guard) = FlareConfig::new()
-    .base_path("logs")
-    .unknown_target(UnknownTarget::Create)
-    .build()?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (layer, guard) = FlareConfig::new()
+        .base_path("logs")
+        .unknown_target(UnknownTarget::Create)
+        .build()?;
 
-let subscriber = tracing_subscriber::registry().with(layer);
-tracing::subscriber::with_default(subscriber, || {
-    let log = guard.logger("tenant-42").unwrap();
-    log.info("tenant created");
-});
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        let log = guard.logger("tenant-42").unwrap();
+        log.info("tenant created");
+    });
 
-guard.flush(None);
+    guard.flush(None);
+    Ok(())
+}
 ```
 
-`guard.logger(name)` 会同步打开文件并启动 writer，只应在启动阶段或低频管理路径调用。
-`UnknownTarget::Create` 不会让事件路径自动创建 service。动态 service 默认上限为
-1,024 个，可通过 `max_dynamic_services` 调整。
+`guard.logger(name)` opens files and starts a writer synchronously, so call it at startup
+or from a management path. The dynamic-service limit defaults to 1,024 and can be changed
+with `max_dynamic_services`.
 
-## 配置
+### Batching
 
-`ServiceConfig` 的主要字段：
-
-| 字段 | 默认值 | 说明 |
-|---|---|---|
-| `level` | `Info` | service 级别阈值 |
-| `rotation` | `Never` | 大小、时间或组合轮转 |
-| `compression` | `None` | gzip、zstd 或 lz4；需要 rotation |
-| `files` / `console` | `true` / `false` | 文件与 stderr 输出 |
-| `queue_size` | 65,536 | 队列记录数预算 |
-| `max_queued_bytes` | `queue_size × 256` | 队列字节预算 |
-| `flush_each` | `true` | 每个 writer 批次后 flush 到 OS |
-| `file_buffer_size` | 64 KiB | 文件 BufWriter 容量 |
-| `sync_on_flush` | `false` | 显式 flush/close 时执行 fsync |
-| `sync_each_batch` | `false` | 每批 flush 后执行 fsync |
-| `overflow` | `Drop` | 队列满时的处理策略 |
-| `rate_limit` | `None` | 每秒入队上限 |
-| `shards` | `1` | writer、队列和文件的并行分片数 |
-| `instance_lock` | `false` | 单实例锁文件 |
-| `follow_symlinks` | `false` | 是否允许日志路径跟随符号链接 |
-
-`LoggerConfig` 提供偏生产的默认值：262,144 条队列、256 KiB 文件缓冲、128 MiB × 10
-轮转，启用 `compression-zstd` 时使用 zstd。各字段可以在构建前覆盖：
+For maximum throughput, bypass tracing dispatch and send final text records directly:
 
 ```rust
-use tracing_flare::{FlareConfig, FlareLevel, FlareRotation, LoggerConfig};
+use tracing_flare::{FlareCoreLevel, FlareRecord};
 
-let _guard = FlareConfig::new()
-    .base_path("logs")
-    .service(
-        LoggerConfig::new("billing")
-            .level(FlareLevel::Debug)
-            .queue_size(512 * 1024)
-            .rotation(FlareRotation::size(256 * 1024 * 1024, 10)),
-    )
-    .install()?;
+let handle = guard.handle("billing").unwrap();
+let core = handle.logger();
+let accepted = core.log_many(
+    (0..10_000).map(|index| FlareRecord::new(FlareCoreLevel::Info, format!("line {index}"))),
+);
 ```
 
-需要低延迟可见性时使用 `ServiceConfig::low_latency()`：每批 flush，8 KiB 缓冲。
-需要持久化保证时使用 `durable()`：每批 flush 后执行 fsync，代价是吞吐下降。
-`flush_each` 只把数据交给操作系统，不等同于 fsync。
+The facade exposes the same `log_many` and `try_log_many` methods; `try_log_many` never
+honors `Overflow::Block`. Records are already final text and are not passed through the
+template again. If the service uses JSON Lines, each record must be marked
+`.with_json()`; unmarked records are counted under the `format` drop reason.
 
-## 轮转与压缩
+Already-joined line blocks use the engine logger:
+
+```rust
+let block = lines.join("\n");
+let accepted = core.log_preformatted_block(FlareCoreLevel::Info, block);
+```
+
+One block is limited to 8 MiB. Control characters are still escaped line by line. JSON
+Lines mode rejects this entry point.
+
+### Async
+
+Async methods are ordinary futures: without `await`, nothing is emitted.
+
+```rust
+use std::time::Duration;
+use tracing_flare::Logger;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let guard = Logger::init_production("logs")?;
+    let log = Logger::get_logger("api");
+
+    log.ainfo("request accepted").await;
+    log.awarn("upstream slow").await;
+    log.aerror("request failed").await;
+
+    guard.shutdown(Some(Duration::from_secs(10)));
+    Ok(())
+}
+```
+
+- The caller location is captured at call time; rendering and enqueue happen on first
+  poll.
+- Enqueue is non-blocking on the tracing path even with `Overflow::Block`; that policy
+  only affects direct engine calls.
+- Lifecycle calls (`flush`, `shutdown`) remain synchronous queue barriers. Call them
+  outside request hot paths.
+- Calling `flush`, `close`, or `shutdown` from a callback running on a writer thread is
+  rejected (those calls return `false`) instead of waiting on the writer itself.
+
+### Rotation and compression
 
 ```rust
 use tracing_flare::{FlareCompression, FlareRotation, ServiceConfig};
 
 let daily = ServiceConfig::new("daily").rotation(FlareRotation::daily(7));
 let hourly = ServiceConfig::new("hourly").rotation(FlareRotation::hourly(24));
+let minutely = ServiceConfig::new("minutely").rotation(FlareRotation::minutely(60));
 let sized = ServiceConfig::new("sized").rotation(FlareRotation::size(64 * 1024 * 1024, 10));
 let zstd = ServiceConfig::new("zstd")
     .rotation(FlareRotation::size(128 * 1024 * 1024, 10))
     .compression(FlareCompression::Zstd);
 ```
 
-时间轮转支持 `S`、`M`、`H`、`D`、`MIDNIGHT` 和 `W0..W6`。`MIDNIGHT` 和按周轮转的
-interval 必须为 1。时间规则使用本地时间，除非显式启用 UTC。
+| Mode | Archive name |
+|---|---|
+| Size | `billing.log.1`, `billing.log.2`, … (`.1` is newest) |
+| Daily | `billing.log.2026-12-02` |
+| Hourly | `billing.log.2026-12-02_15` |
+| Minutely | `billing.log.2026-12-02_15-30` |
 
-大小轮转从 `.1` 开始编号，达到 keep 后删除最旧归档。组合轮转在时间或大小任一条件
-满足时切换。
+- Time rotation uses local time. On restart, the schedule is anchored to the existing
+  file's modification time instead of resetting to “now”.
+- Size rotation numbers from `.1`; when `keep` is reached, the oldest archive is removed.
+- Compression runs on background threads after rotation. Per-sink and process-wide
+  concurrency are bounded; if compression fails, the plain archive is kept and a warning
+  is recorded.
+- `flush` and `close` wait for in-flight compression. Size rotation waits for it too;
+  time-only rotation does not block the writer.
+- Selecting a codec whose feature is disabled fails during configuration validation.
 
-压缩在后台线程执行，每个 sink 和整个进程都有并发上限。达到上限时保留明文归档，不会
-阻塞 writer。压缩临时文件和最终归档在 Unix 上使用 0600；`flush` 和 `close` 会等待在途
-压缩结束。
+### JSON Lines
 
-压缩 codec 由 feature 控制：
-
-- `compression-gzip`
-- `compression-zstd`
-- `compression-lz4`
-- `compression`（同时启用三种）
-
-选择未启用的 codec 会在配置校验阶段返回错误。
-
-## JSON Lines
-
-启用 `json` feature 后，每条日志输出为一个 JSON 对象：
+Enable the `json` feature and turn on JSON Lines at the root:
 
 ```toml
 tracing-flare = { version = "0.1", features = ["json"] }
 ```
 
 ```rust
-use tracing_flare::{FlareConfig, ServiceConfig};
+use tracing_subscriber::prelude::*;
+use tracing_flare::{flare_info, FlareConfig, ServiceConfig};
 
-let (layer, guard) = FlareConfig::new()
-    .base_path("logs")
-    .json_lines(true)
-    .service(ServiceConfig::new("billing").target("billing"))
-    .build()?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (layer, guard) = FlareConfig::new()
+        .base_path("logs")
+        .json_lines(true)
+        .service(ServiceConfig::new("billing").target("billing"))
+        .build()?;
+
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        flare_info!(target: "billing", "order created");
+    });
+
+    guard.flush(None);
+    Ok(())
+}
 ```
 
-字段包括 `schema`、`time`、`level`、`service`、`target`、`message`、`pid`、`thread`，
-以及可选的 `fields`、`file`、`line`、`module_chain` 和 `backtrace`。消息中的换行由
-JSON 转义，不会产生多行日志。
+Each record becomes one JSON object with `schema`, `time`, `level`, `service`, `target`,
+`message`, `pid`, and `thread`, plus optional `fields`, `file`, `line`, `module_chain`,
+and `backtrace`. Newlines in the message are escaped, so one record is always one line.
 
-批量 API 接收最终文本，不会为调用方执行 JSON 序列化。JSON Lines 服务要求批量记录
-显式标记为 JSON：
+The batch API expects final text and does not serialize JSON for the caller. In JSON
+Lines mode, records must be marked explicitly:
 
 ```rust
 use tracing_flare::{FlareCoreLevel, FlareRecord};
 
-let core = guard.handle("billing").unwrap().logger();
+let handle = guard.handle("billing").unwrap();
+let core = handle.logger();
 let record = FlareRecord::new(FlareCoreLevel::Info, r#"{"event":"order_created"}"#).with_json();
 core.log_many([record]);
 ```
 
-未标记的批量文本会计入 `drop_reasons.format` 并被拒绝。
-
-## 生命周期与关停
+### Lifecycle and shutdown
 
 ```rust
 use std::time::Duration;
 
-// 等待所有 service 处理完已入队记录。
+// Wait until every service has processed the records already enqueued.
 guard.flush(Some(Duration::from_secs(10)));
 
-// 幂等关停，返回 flush/close 的真实结果。
+// Idempotent shutdown; returns the real flush/close result.
 guard.shutdown(Some(Duration::from_secs(10)));
 
-// 需要区分超时和 sink 错误时使用结构化报告。
+// Distinguish timeouts from sink errors.
 let report = guard.shutdown_report(Some(Duration::from_secs(10)));
 ```
 
-单个 service 也可以通过 `guard.handle(name)` 获取 `FlareHandle`，执行
-`flush`、`reopen`、`close` 和健康查询。外部 logrotate 后调用 `reopen`，库本身不会
-安装信号处理器。
+A single service can be controlled through `guard.handle(name)`, which returns a
+`FlareHandle` with `flush`, `reopen`, `close`, and `snapshot`. After an external
+logrotate, call `reopen`; the library never installs a signal handler.
 
-Unix fork 子进程在继续使用日志前必须调用 `guard.after_fork_child()`。该调用会丢弃继承
-的 writer 缓冲和 sink 句柄，并且不会释放父进程的实例锁。子进程应重新构建配置。
+Shutdown order is: reject new records, wait for in-flight producers, drain the queues,
+flush, close, then stop the writer threads.
 
-## 安全
+On Unix, a forked child must call `guard.after_fork_child()` before logging again. This
+discards inherited writer buffers and sink handles and does not release the parent's
+instance lock. The child should rebuild its configuration.
 
-- 路径组件拒绝 `..`、路径分隔符、NUL 和控制字符。Windows 额外拒绝 `:`、尾随点和空格、
-  保留设备名。
-- Unix 新建日志目录使用 0700，日志、锁文件和压缩临时文件使用 0600。
-- 活动日志默认使用 `O_NOFOLLOW`，确实需要符号链接时显式设置 `follow_symlinks(true)`。
-- 压缩文件使用 `O_NOFOLLOW`；Unix 通过硬链接发布归档，避免覆盖已有文件。
-- 文本输出会转义 CR、LF、ESC 以及其他 C0/C1 控制字符，防止日志行注入。
-- 单条转义结果上限为 32 MiB，超过时截断并附加 `...[truncated]`。
-- 静态和动态 service 共用路径占用表，拒绝两个 writer 写同一个文件。
+### Health
 
-## 性能
+```rust
+let health = guard.health();
+for service in &health.services {
+    let snapshot = &service.snapshot;
+    println!(
+        "{} alive={} pending={} queued={} dropped={}",
+        service.name, snapshot.alive, snapshot.pending, snapshot.queued_records, snapshot.dropped
+    );
+}
 
-以下数据来自 Windows 10、8 逻辑核、release 构建、未启用 mimalloc。每轮写入
-1,000,000 条记录，批末执行一次 flush。共享开发机的波动约为 ±20%。
+let layer = guard.stats();
+println!("seen={} forwarded={}", layer.seen, layer.forwarded);
+```
 
-| 场景 | 吞吐 |
+Common snapshot fields:
+
+| Field | Meaning |
+|---|---|
+| `alive` / `closed` | Writer alive / shutdown started |
+| `pending` | Channel messages (a batch counts as one message) |
+| `queued_records` / `queued_bytes` | Budget in use by the queue and in-flight batches |
+| `peak_queued_records` / `peak_queued_bytes` | Observed budget peaks |
+| `emitted` / `delivered` | Enqueued by level / written by at least one sink |
+| `dropped` / `dropped_pre` / `dropped_post` | Total / rejected before enqueue / not written after |
+| `drop_reasons` | `overload`, `rate_limited`, `shutdown`, `write_error`, `no_sink`, `panic`, `worker_dead`, `reentrant`, `oversize`, `format` |
+| `write_errors` / `sink_panics` | Sink failure counts |
+| `sinks` | Per-sink `name` / `writes` / `errors` |
+
+Layer counters (`guard.stats()`) report `seen`, `filtered`, `no_route`, `forwarded`,
+`rejected`, `layer_panics`, `reentrant`, and `format_errors`. Snapshots are read field by
+field; they are not atomic point-in-time snapshots, so take them after shutdown when
+strict reconciliation matters. With the `serde` feature, health and snapshot types
+implement `Serialize`.
+
+### Python-style hierarchy
+
+The `python-hierarchy` feature adds parent/child loggers, effective levels, propagation,
+and handlers. Default `get_logger` behavior is unchanged.
+
+```rust
+use tracing_flare::{FlareLevel, Handler, Logger};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = Logger::init_production("logs")?;
+
+    let root = Logger::root();
+    root.add_handler(Handler::new("billing")?);
+
+    let log = Logger::get_logger("billing.api");
+    log.set_level(Some(FlareLevel::Debug));
+    log.info("routed through the billing handler");
+    Ok(())
+}
+```
+
+- The parent of `a.b.c` is `a.b`; the parent of `a` is root. Root has an empty name.
+- An unset level inherits from the nearest ancestor; if no ancestor sets one, the service
+  threshold still applies.
+- Handlers propagate to ancestors and root by default. Identical handlers are
+  deduplicated within one delivery.
+- A logger can hold at most 16 handlers; one propagation plan collects at most 64.
+
+### Safety
+
+- Path components reject `..`, path separators, NUL, and control characters. On Windows,
+  `:`, trailing dots or spaces, and reserved device names are also rejected.
+- New Unix log directories use `0700`; logs, lock files, and compression temporaries use
+  `0600`.
+- Active logs use `O_NOFOLLOW` by default. Set `follow_symlinks(true)` only when a
+  symlink is intentional.
+- Text output escapes CR, LF, ESC, and other C0/C1 control characters to prevent log-line
+  injection. One escaped record is capped at 32 MiB and truncated with a marker.
+- Static and dynamic services share a path-occupancy table; two writers cannot open the
+  same file.
+- The library has no network client, no telemetry, and no implicit signal handler or
+  allocator replacement.
+
+### Feature flags
+
+| Feature | Default | Effect |
+|---|---|---|
+| `json` | off | JSON Lines renderer |
+| `compression-gzip` | off | gzip archives |
+| `compression-zstd` | off | zstd archives |
+| `compression-lz4` | off | lz4 archives |
+| `compression` | off | All three codecs |
+| `serde` | off | `Serialize` for health and snapshot types |
+| `python-hierarchy` | off | Python-style logger hierarchy and handlers |
+| `appender-lite` | off | `tracing-appender`-based compatibility backend |
+| `mimalloc` | off | Install mimalloc as the process allocator |
+
+`appender-lite` is a separate compatibility backend. It does not provide Flare's
+rotation, compression, instance lock, or fork semantics.
+
+### Platform notes and limitations
+
+- `tracing` has five levels. TRACE shares the DEBUG filter slot inside the engine but
+  still renders as TRACE.
+- CRITICAL is an ERROR event with `flare_level = "CRITICAL"`, restored by the layer.
+- `Overflow::Block` only affects direct engine calls (`FlareLogger`, including
+  `log_many`); tracing events from macros and the `Logger` level methods never block.
+- `module_chain` is derived from the source path and can differ from `module_path!` in
+  unusual directory layouts.
+- `funcName` renders as `-` because tracing metadata does not expose a reliable function
+  name.
+- Windows reparse-point protection currently relies on explicit configuration and path
+  validation rather than a dedicated safe-open mode.
+
+## ⚡ Performance
+
+Numbers below are from Windows 10, 8 logical cores, a release build without mimalloc.
+Each round writes 1,000,000 records and flushes once at the end. The shared development
+machine varies by roughly ±20%.
+
+| Path | Throughput |
 |---|---:|
-| 单生产者，默认文本格式 | 1.2–1.7M 条/s |
-| 8 生产者，默认文本格式 | 3.6–4.3M 条/s |
-| 单生产者，`%(message)s` | 1.0–1.8M 条/s |
-| 批量 `log_many`，预格式化记录 | 12–17M 条/s |
-| `log_preformatted_block`，10k 行/块 | 8.5–11.4M 行/s |
-| 已绑定 service 的过滤后 DEBUG/TRACE | 约 25M 条/s |
+| One producer, default text template | 1.2–1.7M records/s |
+| Eight producers, default text template | 3.6–4.3M records/s |
+| One producer, `%(message)s` | 1.0–1.8M records/s |
+| Batch `log_many`, preformatted records | 12–17M records/s |
+| `log_preformatted_block`, 10k lines per block | 8.5–11.4M lines/s |
+| Filtered DEBUG/TRACE on a bound service | about 25M records/s |
 
-逐条 `Logger::info` 的成本主要在 tracing 分发、字段收集、格式化和单条入队。需要更高
-吞吐时应使用批量 API：
+Per-record `Logger::info` cost is dominated by tracing dispatch, field collection,
+formatting, and a single enqueue. Use the batch API when higher throughput matters:
 
 ```rust
 use tracing_flare::{FlareCoreLevel, FlareRecord};
 
-let log = guard.handle("billing").unwrap().logger();
-log.log_many(
+let handle = guard.handle("billing").unwrap();
+let core = handle.logger();
+core.log_many(
     (0..10_000).map(|index| FlareRecord::new(FlareCoreLevel::Info, format!("line {index}"))),
 );
 ```
 
-已经按行拼好的文本可以使用 `log_preformatted_block`：
+Each service has one writer by default. `shards(n)` adds parallel writers and files, but
+ordering is only preserved within a shard and the number of archives grows per shard.
 
-```rust
-let block = lines.join("\n");
-let accepted = log.log_preformatted_block(FlareCoreLevel::Info, block);
-```
+100M records/s on one producer is outside this architecture. At that rate each record has
+about 10 ns, below the cost of formatting, enqueueing, and writing; multi-core aggregation
+would require multiple writers, a memory sink, or higher disk bandwidth.
 
-单块上限为 8 MiB。块内每一行仍会执行控制字符转义；JSON Lines 模式拒绝该入口。
+## 📦 Project Layout
 
-默认每个 service 只有一个 writer。需要并行写多个文件时可以设置 `shards(n)`，但不同
-shard 之间不保证顺序，归档数量也会按 shard 成倍增加。
+| Path | Contents |
+|---|---|
+| `src/lib.rs` | Public re-exports and crate documentation |
+| `src/config.rs` | `FlareConfig`, `ServiceConfig`, `LoggerConfig`, rotation/compression types |
+| `src/layer.rs` | `FlareLayer`: routing, level filtering, formatting, enqueue |
+| `src/router.rs` | Service registry, target routing, fallback, dynamic-service limits |
+| `src/logger.rs` | `Logger` facade, name registry, sync and async entry points |
+| `src/level.rs` | `FlareLevel` (five tracing levels plus CRITICAL) |
+| `src/format.rs` | Text template compiler and renderer |
+| `src/guard.rs` | `FlareGuard`, `FlareHandle`, health and shutdown reports |
+| `src/stats.rs` | Layer counters |
+| `src/lock.rs` | Single-instance lock |
+| `src/hierarchy.rs` | Optional Python-style logger hierarchy |
+| `src/appender.rs` | Optional `appender-lite` backend |
+| `src/allocator.rs` | Optional mimalloc global allocator |
+| `src/engine/` | Queue, writer, sinks, rotation, compression, records |
+| `benches/flare.rs` | Criterion benchmarks |
+| `tests/` | Regression, concurrency, loom, and soak tests |
+| `bench/` | Baseline, gate, and performance report scripts |
 
-单生产者 100M/s 不在当前架构范围内。100M/s 意味着每条约 10ns 的预算，低于一次记录
-格式化、入队和写盘的成本；多核聚合还需要多 writer、内存 sink 或更高的磁盘带宽。
-
-## 平台与限制
-
-- tracing 只有五个级别。TRACE 在引擎内部映射为 DEBUG，但显示仍为 TRACE。
-- CRITICAL 是 tracing ERROR 加 `flare_level = "CRITICAL"` 的扩展。
-- `FlareOverflow::Block` 只影响直接调用 `FlareLogger` 的路径，tracing 事件路径始终非阻塞。
-- `module_chain` 从文件路径推导，极端目录布局下可能与 `module_path!` 不一致。
-- Windows reparse point 防护目前仍以显式配置和路径校验为主。
-- `appender-lite` 是独立兼容后端，不提供轮转、压缩、实例锁和 fork 语义。
-- 仓库提供的最低支持版本为 1.82，开发和基准使用 Rust 1.100。
-
-## 开发
+## 🛠️ Development
 
 ```bash
 cargo fmt --all -- --check
@@ -428,7 +669,7 @@ cargo test -- --test-threads=1
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 ```
 
-性能基准：
+Benchmarks and the regression gate:
 
 ```bash
 cargo bench --features compression-gzip --bench flare -- --noplot
@@ -436,9 +677,30 @@ python bench/gate.py --threshold 0.10
 python bench/perf_report.py --runs 3
 ```
 
-基准结果依赖机器与磁盘，门禁只应在同一台参考机上比较。刷新基线前需要确认性能变化
-符合预期。
+Benchmark results depend on the machine and disk. The gate is meaningful only on the same
+reference machine; refresh the baseline only after confirming the performance change is
+intended.
 
-## 许可证
+## 🤝 Contributing
 
-MIT，见 `LICENSE`。
+Issues and pull requests are welcome. For larger changes, open an issue first. Before
+submitting, run the checks above, add a regression test for the new behavior, and update
+the documentation and changelog. Performance changes should include a baseline, the
+measurement environment, before/after numbers, and the gate result.
+
+## 🙏 Acknowledgements
+
+The API is built on the Rust [`tracing`](https://github.com/tokio-rs/tracing) and
+[`tracing-subscriber`](https://github.com/tokio-rs/tracing) ecosystem. The bounded queue
+uses [`crossbeam-channel`](https://github.com/crossbeam-rs/crossbeam); shared state uses
+`arc-swap`; time handling uses `chrono`. Archive compression uses `flate2`, `zstd`,
+`lz4_flex`, and `rayon`. Small collections use `smallvec`, errors use `thiserror`, and
+platform APIs come from `libc` and `windows-sys`.
+
+## 📈 Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=0xferdv/tracing-flare&type=Date)](https://star-history.com/#0xferdv/tracing-flare&Date)
+
+## 📄 License
+
+MIT. See [LICENSE](LICENSE).
