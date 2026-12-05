@@ -45,7 +45,8 @@ const MAX_RETAINED_SCRATCH: usize = 256 * 1024;
 thread_local! {
     /// 当前线程是否已经在 `on_event` 内，用于阻止 layer 自身递归.
     static IN_LAYER: Cell<bool> = const { Cell::new(false) };
-    /// 复用的渲染缓冲；格式化结果只复制一次成 `Arc<str>`，避免每事件额外分配临时 String.
+    /// 渲染缓冲；渲染完成后整个 `String` 通过 `mem::take` 移入队列里的 `Record`，零复制.
+    /// 代价是下一条事件需要重新分配；高吞吐场景请用批量 API 或启用 `mimalloc` feature.
     static RENDER_BUF: RefCell<String> = const { RefCell::new(String::new()) };
     /// 复用的字段 visitor；消息缓冲与字段 Vec 保留容量，减少每事件两次分配.
     static VISITOR: RefCell<EventVisitor> = RefCell::new(EventVisitor::default());
