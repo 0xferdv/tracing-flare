@@ -111,6 +111,31 @@ impl FlareLevel {
             _ => None,
         }
     }
+
+    /// 把级别标签解析回 `FlareLevel`。
+    ///
+    /// 参数：`label` 是级别标签；匹配大小写不敏感，忽略前后空白，并接受常见别名 `WARN`
+    /// 与 `FATAL`。
+    /// 返回值：已知标签返回对应级别，未知标签返回 `None`。
+    /// 设计原因：配置与环境变量只有字符串，解析集中在这里，避免调用方各自实现映射。
+    pub fn from_label(label: &str) -> Option<Self> {
+        let label = label.trim();
+        if label.eq_ignore_ascii_case("TRACE") {
+            Some(Self::Trace)
+        } else if label.eq_ignore_ascii_case("DEBUG") {
+            Some(Self::Debug)
+        } else if label.eq_ignore_ascii_case("INFO") {
+            Some(Self::Info)
+        } else if label.eq_ignore_ascii_case("WARN") || label.eq_ignore_ascii_case("WARNING") {
+            Some(Self::Warn)
+        } else if label.eq_ignore_ascii_case("ERROR") {
+            Some(Self::Error)
+        } else if label.eq_ignore_ascii_case("CRITICAL") || label.eq_ignore_ascii_case("FATAL") {
+            Some(Self::Critical)
+        } else {
+            None
+        }
+    }
 }
 
 impl From<tracing::Level> for FlareLevel {
