@@ -4,7 +4,7 @@
 
 use tracing_flare::FlareLevel;
 
-/// 每个级别都能用 `label()` 的输出解析回来，且大小写不敏感.
+/// 规范标签的字面量形式（大写与小写）都解析到对应级别.
 ///
 /// 参数：无；断言：六个规范标签的大写与小写形式都映射到对应级别.
 #[test]
@@ -19,12 +19,30 @@ fn parses_every_canonical_label_case_insensitively() {
     ];
 
     for (label, expected) in cases {
+        let lower = label.to_ascii_lowercase();
         assert_eq!(FlareLevel::from_label(label), Some(expected), "{label}");
+        assert_eq!(FlareLevel::from_label(&lower), Some(expected), "{lower}");
+    }
+}
+
+/// 每个级别的 `label()` 输出都能解析回自身.
+///
+/// 参数：无；断言：`from_label(level.label()) == Some(level)` 对六个级别成立.
+#[test]
+fn round_trips_every_level_through_label() {
+    for level in [
+        FlareLevel::Trace,
+        FlareLevel::Debug,
+        FlareLevel::Info,
+        FlareLevel::Warn,
+        FlareLevel::Error,
+        FlareLevel::Critical,
+    ] {
         assert_eq!(
-            FlareLevel::from_label(&label.to_ascii_lowercase()),
-            Some(expected),
+            FlareLevel::from_label(level.label()),
+            Some(level),
             "{}",
-            label.to_ascii_lowercase()
+            level.label()
         );
     }
 }
