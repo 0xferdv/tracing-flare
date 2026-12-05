@@ -1,6 +1,6 @@
 [package]
 name = "tracing-flare"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Tracing-native, pure Rust logging with a self-contained flare core"
 license = "MIT"
@@ -88,3 +88,6 @@ opt-level = 3
 lto = true
 codegen-units = 1
 opt-level = 3
+
+# 明确声明不继承宿主 workspace 的 lints; tracing-flare 是独立 crate.
+[lints]
