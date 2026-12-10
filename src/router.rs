@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::engine::console::ConsoleSink;
 use crate::engine::level::Level;
@@ -25,15 +25,53 @@ use crate::format::TextFormat;
 use crate::guard::FlareGuard;
 use crate::layer::FlareLayer;
 use crate::level::FlareLevel;
-use crate::lock::{acquire_instance_lock, release_instance_lock, InstanceLock};
+use crate::lock::{acquire_instance_lock_owned, release_instance_lock, InstanceLock};
+use crate::resource::FilePermit;
 use crate::stats::FlareStats;
 
+/// 进程级路由 generation 计数器.
+///
+/// 设计原因：线程内路由缓存只按 generation 判新旧；若每个 `Router` 都从 1 开始，同一线程上
+/// 先后安装的两个 `Router` 会命中彼此留下的缓存，把事件路由到已卸载的旧 service。
+/// 改为全局单调计数后，每次构造和每次发布都拿到唯一值，跨 `Router` 的缓存不会误命中.
+static ROUTE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// 进程级 Router 身份计数器.
+///
+/// 参数：无.
+/// 返回值：进程内唯一的 RouterId.
+/// 缓存和 service 绑定同时校验 RouterId 与路由 epoch，避免不同 Router 复用同一版本号.
+static ROUTER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 取下一个全局唯一的路由 generation.
+///
+/// 参数：无.
+/// 返回值：进程内单调递增的 `u64`.
+/// 这里用 `Relaxed` 只保证值唯一；发布顺序由不可变快照的 ArcSwap store 负责.
+fn next_generation() -> u64 {
+    ROUTE_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 取下一个进程内唯一的 RouterId.
+///
+/// 参数：无.
+/// 返回值：单调递增的 `u64`.
+fn next_router_id() -> u64 {
+    ROUTER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 一次发布的路由快照.
+///
+/// 字段：`router_id/generation` 是缓存身份；`services` 是完整运行时列表，供 fork/shutdown 无锁枚举；
+/// `routes` 是前缀路由；`names` 只存 service name；`targets` 只存 target alias；`fallback` 是默认落点.
+/// 快照发布后不可变，读路径不需要同时读取多份独立原子状态.
 pub(crate) struct RouteTable {
-    /// 前缀路由表，按前缀长度降序排列，命中第一个路径边界匹配.
+    pub(crate) router_id: u64,
+    pub(crate) generation: u64,
+    pub(crate) services: Vec<Arc<ServiceEntry>>,
     pub(crate) routes: Vec<(String, Arc<ServiceEntry>)>,
-    /// 精确 service 名/target 查找，供动态 Logger 门面使用，避免每次 O(services) 扫描.
-    pub(crate) names: std::collections::HashMap<String, Arc<ServiceEntry>>,
-    /// 未匹配 target 时的 fallback service.
+    pub(crate) names: HashMap<String, Arc<ServiceEntry>>,
+    pub(crate) targets: HashMap<String, Arc<ServiceEntry>>,
     pub(crate) fallback: Option<Arc<ServiceEntry>>,
 }
 
@@ -43,7 +81,7 @@ pub(crate) struct RouteTable {
 /// 返回值：第一个前缀匹配或 fallback.
 /// 匹配规则：完全相等，或 `target` 以 `prefix` 开头且剩余部分以 `.`/`::`/`/` 开始，
 /// 防止 `app` 误匹配 `application`.
-fn route_in(table: &RouteTable, target: &str) -> Option<Arc<ServiceEntry>> {
+pub(crate) fn route_in(table: &RouteTable, target: &str) -> Option<Arc<ServiceEntry>> {
     for (prefix, service) in &table.routes {
         let matches = target == prefix
             || target.strip_prefix(prefix).is_some_and(|rest| {
@@ -73,17 +111,118 @@ fn build_lock_index(name: &str) -> usize {
     (hash as usize) % BUILD_LOCK_STRIPES
 }
 
+/// 动态构建关停屏障.
+///
+/// 字段：`state` 保存活跃构建数与 closing 标志；`ready` 在最后一个构建退出时唤醒关停线程.
+/// 相比 `RwLock`，这里支持绝对 deadline，且关停不会无限期等待构建锁.
+struct BuildGate {
+    state: Mutex<BuildGateState>,
+    ready: Condvar,
+}
+
+/// BuildGate 的可变状态.
+///
+/// 字段：`active` 是已进入构建临界区的线程数；`closing` 一旦置位不再接受新构建.
+struct BuildGateState {
+    active: usize,
+    closing: bool,
+}
+
+/// 活跃动态构建的 RAII 令牌.
+///
+/// 字段：`gate` 指向共享屏障；Drop 时减少活跃数并唤醒等待者.
+struct BuildGuard<'a> {
+    gate: &'a BuildGate,
+}
+
+impl BuildGate {
+    /// 创建空屏障；参数无.
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(BuildGateState {
+                active: 0,
+                closing: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// 进入动态构建临界区.
+    ///
+    /// 参数：无.
+    /// 返回值：活跃令牌；关停已开始时返回配置错误.
+    fn begin(&self) -> Result<BuildGuard<'_>, FlareError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closing {
+            return Err(FlareError::Config(
+                "FlareGuard is shutting down; refusing to create a dynamic service".to_string(),
+            ));
+        }
+        state.active = state.active.saturating_add(1);
+        Ok(BuildGuard { gate: self })
+    }
+
+    /// 拒绝新构建并等待已有构建退出.
+    ///
+    /// 参数：`timeout` 是总等待预算.
+    /// 返回值：所有构建在预算内退出为 true.
+    /// `Instant + Duration::MAX` 在部分平台会溢出；此时退化为 24 小时绝对截止时间，
+    /// 既不会 panic，也不会因为溢出直接放弃等待正在收尾的构建.
+    fn close(&self, timeout: Duration) -> bool {
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(timeout)
+            .unwrap_or_else(|| now + Duration::from_secs(24 * 60 * 60));
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closing = true;
+        while state.active != 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, wait) = self
+                .ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+            if wait.timed_out() && state.active != 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Drop for BuildGuard<'_> {
+    /// 减少活跃构建数；参数/返回值：无.
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active = state.active.saturating_sub(1);
+        if state.active == 0 {
+            self.gate.ready.notify_all();
+        }
+    }
+}
+
 /// Service 注册/路由核心.
 ///
-/// 字段说明：`state` 原子发布路由表；`generation` 供线程缓存失效；`entries` 是静态 service；
-/// `dynamic` 是按需创建的服务；`base_path/template/create_enabled/max_dynamic_services` 是动态创建
-/// 策略；`closed/forked` 是生命周期/fork 状态；`build_locks` 按名字分片创建锁；
-/// `build_gate` 让 shutdown 等待在途创建；`publish_lock` 串行化路由表发布；`stats` 是 layer 计数；
-/// `paths` 是已解析文件路径的 owner 表，构建期和动态创建都据此拒绝同 inode 双 writer.
+/// 字段说明：`state` 原子发布完整路由快照；`dynamic` 仅用于构建期登记，不参与读路径/fork/shutdown；
+/// `base_path/template/create_enabled/max_dynamic_services` 是动态创建策略；`closed/forked` 是生命周期状态；
+/// `build_locks` 按名字分片创建锁；`build_gate` 提供可超时的关停屏障；`publish_lock` 串行化路由发布；
+/// `reserved_builds/reserved_targets` 防止并发构建越过名额或重复 target；`paths` 是文件路径 owner 表；
+/// `stats` 是 layer 计数.
 pub(crate) struct Router {
     state: ArcSwap<RouteTable>,
-    generation: AtomicU64,
-    entries: Vec<Arc<ServiceEntry>>,
     dynamic: Mutex<HashMap<String, Arc<ServiceEntry>>>,
     base_path: PathBuf,
     template: ServiceConfig,
@@ -92,73 +231,81 @@ pub(crate) struct Router {
     closed: AtomicBool,
     forked: AtomicBool,
     build_locks: [Mutex<()>; BUILD_LOCK_STRIPES],
-    build_gate: RwLock<()>,
+    build_gate: BuildGate,
     publish_lock: Mutex<()>,
     reserved_builds: Mutex<usize>,
-    paths: Mutex<HashMap<PathBuf, String>>,
+    reserved_targets: Mutex<HashMap<String, String>>,
+    paths: Mutex<PathRegistry>,
     /// 是否输出 JSON Lines；传给静态与动态 service 的引擎 logger，用于批量格式守卫.
     json_lines: bool,
     pub(crate) stats: Arc<FlareStats>,
 }
 
 impl Router {
-    /// 把 tracing target 解析为 service.
+    /// 在不可变快照的守卫生命周期内执行只读查询.
     ///
-    /// 参数：`target` 是 tracing target；返回值：匹配 service 或 fallback.
-    /// 读路径只做 ArcSwap load + 前缀扫描，不拿锁.
-    pub(crate) fn route(&self, target: &str) -> Option<Arc<ServiceEntry>> {
-        let table = self.state.load();
-        route_in(&table, target)
-    }
-
-    /// 返回路由表版本.
-    ///
-    /// 参数：无；返回值：单调递增 generation.
-    /// 生产线程缓存用它判断是否需要重新解析 target.
+    /// 参数：`f` 接收当前快照；返回值：`f` 的结果.
+    /// 热路径不能用 `snapshot()`/`load_full`：`load_full` 每次都会对快照强引用做一次原子加/减，
+    /// 高并发 emit 时会争用同一个缓存行；`load` 守卫只在写者释放旧快照时参与引用计数.
     #[inline]
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+    pub(crate) fn with_table<R>(&self, f: impl FnOnce(&RouteTable) -> R) -> R {
+        let table = self.state.load();
+        f(&table)
     }
 
     /// 返回所有 service 快照.
     ///
-    /// 参数：无；返回值：静态 + 动态 service 的 `Arc` 列表.
-    /// 用于 shutdown/flush/health；fork 子进程优先 `try_lock`，避免继承锁死锁.
+    /// 参数：无；返回值：当前快照中的完整 service 列表.
+    /// fork 与 shutdown 只读不可变快照，不触碰可能被继承锁占用的 `dynamic` Mutex.
     pub(crate) fn all_entries(&self) -> Vec<Arc<ServiceEntry>> {
-        let mut entries: Vec<Arc<ServiceEntry>> = self.entries.to_vec();
-        if self.forked.load(Ordering::Acquire) {
-            if let Ok(dynamic) = self.dynamic.try_lock() {
-                entries.extend(dynamic.values().cloned());
-            }
-        } else {
-            let dynamic = self
-                .dynamic
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            entries.extend(dynamic.values().cloned());
-        }
-        entries
+        self.state.load_full().services.clone()
     }
 
     /// 是否至少存在一个 service.
     ///
-    /// 参数：无；返回值：已发布路由表是否非空.
-    /// 用于 reserved-target 事件的快速准入判断.
-    /// 读路径只加载 `ArcSwap` 快照，不锁 `dynamic`：静态 service 与动态 service 在发布时都会写入
-    /// `routes/names`，因此快照足以回答“是否存在落点”. 原先在静态表为空时读取 `dynamic` 会让每条
-    /// Logger 门面事件争用同一把全局 Mutex，且该锁可能被慢速动态创建持有.
+    /// 参数：无；返回值：已发布路由快照是否非空.
     #[inline]
     pub(crate) fn has_services(&self) -> bool {
         let table = self.state.load();
-        !table.routes.is_empty() || table.fallback.is_some() || !table.names.is_empty()
+        !table.services.is_empty()
     }
 
     /// 按精确名字/target 查找 service.
     ///
-    /// 参数：`name` 是 service 名或 target；返回值：命中项或 `None`.
+    /// 参数：`name` 是 service 名或 target；返回值：service name 优先，其次 target alias.
+    /// 该接口用于显式句柄查找；动态创建必须使用 [`Self::find_name`]，不能把 target alias 当成已创建名称.
     pub(crate) fn find(&self, name: &str) -> Option<Arc<ServiceEntry>> {
         let table = self.state.load();
-        table.names.get(name).cloned()
+        table
+            .names
+            .get(name)
+            .or_else(|| table.targets.get(name))
+            .cloned()
+    }
+
+    /// 只按 service name 查找.
+    ///
+    /// 参数：`name` 是动态 service 名；返回值：已存在的同名 service.
+    /// target alias 不参与判断，避免 `logger("shared")` 静默复用 target 为 shared 的其他 service.
+    pub(crate) fn find_name(&self, name: &str) -> Option<Arc<ServiceEntry>> {
+        self.state.load().names.get(name).cloned()
+    }
+
+    /// 返回仍可复用的同名 service.
+    ///
+    /// 参数：`name` 是 service 名.
+    /// 返回值：不存在为 `None`；存在但正在移除/已关闭时返回明确的配置错误.
+    fn find_active_name(&self, name: &str) -> Result<Option<Arc<ServiceEntry>>, FlareError> {
+        let Some(entry) = self.find_name(name) else {
+            return Ok(None);
+        };
+        if entry.is_active() {
+            Ok(Some(entry))
+        } else {
+            Err(FlareError::Config(format!(
+                "service {name:?} is being removed; retry after remove_service completes"
+            )))
+        }
     }
 
     /// 按名称按需创建 service.
@@ -177,7 +324,7 @@ impl Router {
                 "FlareGuard is shutting down; refusing to create a dynamic service".to_string(),
             ));
         }
-        if let Some(entry) = self.find(name) {
+        if let Some(entry) = self.find_active_name(name)? {
             return Ok(entry);
         }
         let mut config = self.template.clone();
@@ -207,47 +354,76 @@ impl Router {
                 "FlareGuard is shutting down; refusing to create a dynamic service".to_string(),
             ));
         }
-        if let Some(entry) = self.find(name) {
+        if let Some(entry) = self.find_active_name(name)? {
             return Ok(entry);
         }
         let _name_guard = self.build_locks[build_lock_index(name)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // 读闸允许不同名字并行构建；mark_closed 获取写闸，必须等所有在途构建结束.
-        let _build_gate = self
-            .build_gate
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _build_gate = self.build_gate.begin()?;
         if self.closed.load(Ordering::Acquire) {
             return Err(FlareError::Config(
                 "FlareGuard is shutting down; refusing to create a dynamic service".to_string(),
             ));
         }
-        // 双重检查：等待 stripe 锁期间，其他线程可能已经创建了同名 service.
-        if let Some(entry) = self.find(name) {
+        // 双重检查：等待 stripe 锁期间，其他线程可能已经创建了同名 service，或开始移除.
+        if let Some(entry) = self.find_active_name(name)? {
             return Ok(entry);
         }
         if !self.create_enabled {
+            self.stats
+                .service_creation_failures
+                .fetch_add(1, Ordering::Relaxed);
             return Err(FlareError::Config(format!(
                 "service {name:?} does not exist; set unknown_target(Create) and use FlareGuard::logger"
             )));
         }
         config.name = name.to_string();
-        config.validate()?;
-        let path_keys = self.reserve_service_paths(&config)?;
-        if let Err(error) = self.reserve_dynamic_slot(name) {
-            self.release_service_paths(&path_keys);
+        if let Err(error) = config.validate() {
+            self.stats
+                .service_creation_failures
+                .fetch_add(1, Ordering::Relaxed);
             return Err(error);
         }
-        let entry = match build_service(&self.base_path, config, self.json_lines) {
-            Ok(entry) => Arc::new(entry),
+        let path_keys = match self.reserve_service_paths(&config) {
+            Ok(keys) => keys,
             Err(error) => {
-                self.cancel_dynamic_slot();
-                self.release_service_paths(&path_keys);
+                self.stats
+                    .service_creation_failures
+                    .fetch_add(1, Ordering::Relaxed);
                 return Err(error);
             }
         };
-        self.publish_dynamic(name, Arc::clone(&entry));
+        if let Err(error) = self.reserve_dynamic_slot(name, &config.target) {
+            self.release_service_paths(&path_keys, name);
+            self.stats
+                .service_creation_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(error);
+        }
+        let target = config.target.clone();
+        let router_id = self.state.load().router_id;
+        let entry = match build_service(&self.base_path, config, self.json_lines, router_id) {
+            Ok(entry) => Arc::new(entry),
+            Err(error) => {
+                self.cancel_dynamic_slot(&target);
+                self.release_service_paths(&path_keys, name);
+                self.stats
+                    .service_creation_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.publish_dynamic(name, Arc::clone(&entry)) {
+            // shutdown 已拒绝发布：entry 不会再被路由，但 writer 仍可能存活.先有界关闭并释放
+            // 实例锁，再释放路径 owner，避免注册表永久持有 flock.
+            entry.close_unpublished(Duration::from_secs(2));
+            self.release_service_paths(&path_keys, name);
+            self.stats
+                .service_creation_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(error);
+        }
         Ok(entry)
     }
 
@@ -257,7 +433,7 @@ impl Router {
     /// 返回值：成功返回已插入的路径键；冲突返回配置错误.
     /// 与静态构建期校验共用同一 path identity 规则；动态名字不能通过不同 service 名绕过同 inode
     /// 双 writer 防护. 预留先于文件创建，失败由调用方释放.
-    fn reserve_service_paths(&self, config: &ServiceConfig) -> Result<Vec<PathBuf>, FlareError> {
+    fn reserve_service_paths(&self, config: &ServiceConfig) -> Result<Vec<PathKeys>, FlareError> {
         let keys = service_path_keys(&self.base_path, config);
         if keys.is_empty() {
             return Ok(keys);
@@ -266,24 +442,21 @@ impl Router {
             .paths
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for key in &keys {
-            if let Some(owner) = paths.get(key) {
-                return Err(FlareError::Config(format!(
+        paths
+            .reserve(&keys, &config.name)
+            .map_err(|(owner, path)| {
+                FlareError::Config(format!(
                     "log path conflict: service {:?} path {:?} is already used by service {owner:?}",
-                    config.name, key
-                )));
-            }
-        }
-        for key in &keys {
-            paths.insert(key.clone(), config.name.clone());
-        }
+                    config.name, path
+                ))
+            })?;
         Ok(keys)
     }
 
     /// 释放动态 service 预留但最终构建失败的路径.
     ///
-    /// 参数：`keys` 是 [`Self::reserve_service_paths`] 返回的键.
-    fn release_service_paths(&self, keys: &[PathBuf]) {
+    /// 参数：`keys` 是 [`Self::reserve_service_paths`] 返回的键；`owner` 是 service 名.
+    fn release_service_paths(&self, keys: &[PathKeys], owner: &str) {
         if keys.is_empty() {
             return;
         }
@@ -291,17 +464,15 @@ impl Router {
             .paths
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for key in keys {
-            paths.remove(key);
-        }
+        paths.release(keys, owner);
     }
 
-    /// 预留一个动态 service 名额.
+    /// 预留一个动态 service 名额和 target.
     ///
-    /// 参数：`name` 是 service 名，仅用于错误信息.
-    /// 返回值：成功预留或达到上限.
-    /// 预留和 `dynamic` 插入都在 `publish_lock` 下，避免不同名字并发创建时超过硬上限.
-    fn reserve_dynamic_slot(&self, name: &str) -> Result<(), FlareError> {
+    /// 参数：`name` 是 service 名；`target` 是即将发布的 tracing target.
+    /// 返回值：成功预留或达到上限/目标冲突.
+    /// 预留和 `dynamic` 插入都在 `publish_lock` 下，避免不同名字并发创建时超过硬上限或发布重复 target.
+    fn reserve_dynamic_slot(&self, name: &str, target: &str) -> Result<(), FlareError> {
         let _publish = self
             .publish_lock
             .lock()
@@ -314,6 +485,21 @@ impl Router {
             .dynamic
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut reserved_targets = self
+            .reserved_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let table = self.state.load();
+        if table.targets.contains_key(target) {
+            return Err(FlareError::Config(format!(
+                "duplicate target: {target:?}; dynamic service {name:?} cannot reuse an existing target"
+            )));
+        }
+        if reserved_targets.contains_key(target) {
+            return Err(FlareError::Config(format!(
+                "duplicate target: {target:?}; another dynamic service is being created"
+            )));
+        }
         if dynamic.len().saturating_add(*reserved) >= self.max_dynamic_services {
             return Err(FlareError::Config(format!(
                 "dynamic service limit reached ({}); refusing to create {name:?}",
@@ -321,18 +507,33 @@ impl Router {
             )));
         }
         *reserved = reserved.saturating_add(1);
+        reserved_targets.insert(target.to_string(), name.to_string());
         Ok(())
     }
 
     /// 发布已创建成功的动态 service，并释放预留名额.
     ///
     /// 参数：`name` 是 service 名；`entry` 是已启动的 service.
-    /// 返回值：无.
-    fn publish_dynamic(&self, name: &str, entry: Arc<ServiceEntry>) {
+    /// 返回值：发布成功；关停已开始时拒绝发布并释放预留.
+    fn publish_dynamic(&self, name: &str, entry: Arc<ServiceEntry>) -> Result<(), FlareError> {
         let _publish = self
             .publish_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            let mut reserved = self
+                .reserved_builds
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *reserved = reserved.saturating_sub(1);
+            self.reserved_targets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&entry.target);
+            return Err(FlareError::Config(
+                "FlareGuard is shutting down; refusing to publish a dynamic service".to_string(),
+            ));
+        }
         {
             let mut reserved = self
                 .reserved_builds
@@ -347,13 +548,18 @@ impl Router {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             dynamic.insert(name.to_string(), Arc::clone(&entry));
         }
+        self.reserved_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&entry.target);
         self.publish_route(entry);
+        Ok(())
     }
 
-    /// 创建失败时释放动态名额.
+    /// 创建失败时释放动态名额和 target 预留.
     ///
-    /// 参数：无；返回值：无.
-    fn cancel_dynamic_slot(&self) {
+    /// 参数：`target` 是构建前预留的 target；返回值：无.
+    fn cancel_dynamic_slot(&self, target: &str) {
         let _publish = self
             .publish_lock
             .lock()
@@ -363,44 +569,174 @@ impl Router {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *reserved = reserved.saturating_sub(1);
+        self.reserved_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(target);
     }
 
-    /// 把新 service 发布到路由表.
+    /// 把新 service 发布到完整路由快照.
     ///
-    /// 参数：`entry` 是新建 service.
-    /// 返回值：无.
-    /// 实现复制 routes/names、按前缀长度降序排序，用 ArcSwap 原子发布，最后递增 generation 让线程缓
-    /// 存失效.
+    /// 参数：`entry` 是新建 service；返回值：无.
+    /// 快照包含 service 列表、name/target 索引和新 epoch，ArcSwap 一次发布，缓存不会观察到分叉状态.
     fn publish_route(&self, entry: Arc<ServiceEntry>) {
         let table = self.state.load_full();
+        let mut services = table.services.clone();
+        services.push(Arc::clone(&entry));
         let mut routes = table.routes.clone();
         routes.push((entry.target.clone(), Arc::clone(&entry)));
         routes.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
         let mut names = table.names.clone();
-        names
-            .entry(entry.name.clone())
-            .or_insert_with(|| Arc::clone(&entry));
-        names
-            .entry(entry.target.clone())
-            .or_insert_with(|| Arc::clone(&entry));
+        names.insert(entry.name.clone(), Arc::clone(&entry));
+        let mut targets = table.targets.clone();
+        targets.insert(entry.target.clone(), Arc::clone(&entry));
         self.state.store(Arc::new(RouteTable {
+            router_id: table.router_id,
+            generation: next_generation(),
+            services,
             routes,
             names,
+            targets,
             fallback: table.fallback.clone(),
         }));
-        // 先发布路由表再递增 generation，确保观察到新 generation 的缓存不会继续持有旧表派生条目.
-        self.generation.fetch_add(1, Ordering::Release);
     }
 
-    /// 按动态 logger 名路由.
+    /// 按名称路由（测试辅助）.
     ///
-    /// 参数：`name` 是 logger 名；返回值：精确名字/target 命中优先，否则走正常前缀/fallback 路由.
+    /// 参数：`name` 是 service 名/target；返回值：与 layer 相同的 name→target→prefix 顺序.
+    #[cfg(test)]
     pub(crate) fn route_name(&self, name: &str) -> Option<Arc<ServiceEntry>> {
         let table = self.state.load();
-        if let Some(entry) = table.names.get(name) {
-            return Some(Arc::clone(entry));
+        table
+            .names
+            .get(name)
+            .or_else(|| table.targets.get(name))
+            .cloned()
+            .or_else(|| route_in(&table, name))
+    }
+
+    /// 移除一个动态 service.
+    ///
+    /// 参数：`name` 是动态 service 名；`timeout` 是 close 预算.
+    /// 返回值：`Ok(false)` 表示不存在或 writer 关闭超时；`Ok(true)` 表示路由已移除且 writer 已关闭；
+    /// 静态 service 返回配置错误.
+    /// 生命周期顺序：在同一 name 构建锁内发布 `Closing`，再关闭 writer，最后在发布锁内摘除路由并释放
+    /// 路径 owner/实例锁。这样 ensure 不会在 close 窗口复用已关闭 service，超时后也可重试.
+    pub(crate) fn remove_dynamic(&self, name: &str, timeout: Duration) -> Result<bool, FlareError> {
+        if self.forked.load(Ordering::Acquire) {
+            return Err(FlareError::Config(
+                "cannot remove a dynamic service in a forked child".to_string(),
+            ));
         }
-        route_in(&table, name)
+        let name_guard = self.build_locks[build_lock_index(name)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = self
+            .dynamic
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .cloned();
+        let Some(entry) = entry else {
+            // 名字存在但不在动态表：静态 service 不允许 remove，必须明确报错而不是伪装成不存在.
+            return if self.find_name(name).is_some() {
+                Err(FlareError::Config(format!(
+                    "service {name:?} is static and cannot be removed"
+                )))
+            } else {
+                Ok(false)
+            };
+        };
+        {
+            let _publish = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let dynamic = self
+                .dynamic
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !dynamic
+                .get(name)
+                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+            {
+                return Ok(false);
+            }
+            match entry.state() {
+                ServiceState::Active => {
+                    entry.mark_closing();
+                }
+                ServiceState::Closing => {}
+                ServiceState::Closed => return Ok(false),
+            }
+        }
+        // 关闭 writer 不持有构建锁/发布锁，避免慢 sink 阻塞其他名字的创建；同一名字的 ensure 会
+        // 因 Closing 状态得到明确错误，而不是拿到已关闭 entry.
+        drop(name_guard);
+        if !entry.logger.close(timeout) {
+            return Ok(false);
+        }
+
+        let _name_guard = self.build_locks[build_lock_index(name)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _publish = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut dynamic = self
+            .dynamic
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !dynamic
+            .get(name)
+            .is_some_and(|current| Arc::ptr_eq(current, &entry))
+        {
+            return Ok(false);
+        }
+        dynamic.remove(name);
+        let table = self.state.load_full();
+        let services: Vec<_> = table
+            .services
+            .iter()
+            .filter(|service| !Arc::ptr_eq(service, &entry))
+            .cloned()
+            .collect();
+        let routes: Vec<_> = table
+            .routes
+            .iter()
+            .filter(|(_, service)| !Arc::ptr_eq(service, &entry))
+            .cloned()
+            .collect();
+        let mut names = table.names.clone();
+        if names
+            .get(name)
+            .is_some_and(|service| Arc::ptr_eq(service, &entry))
+        {
+            names.remove(name);
+        }
+        let mut targets = table.targets.clone();
+        if targets
+            .get(&entry.target)
+            .is_some_and(|service| Arc::ptr_eq(service, &entry))
+        {
+            targets.remove(&entry.target);
+        }
+        entry.mark_closed();
+        self.state.store(Arc::new(RouteTable {
+            router_id: table.router_id,
+            generation: next_generation(),
+            services,
+            routes,
+            names,
+            targets,
+            fallback: table.fallback.clone(),
+        }));
+        // 名字已从快照摘除，且仍持有 name 构建锁：新的同名 ensure 会等这里释放路径 owner 后再构建，
+        // 不会看到“路由已删除但路径仍被旧 owner 占用”的中间态.
+        entry.release_lock();
+        self.release_service_paths(&entry.path_keys, &entry.name);
+        Ok(true)
     }
 
     /// 返回 layer 统计数据.
@@ -410,25 +746,40 @@ impl Router {
         Arc::clone(&self.stats)
     }
 
+    /// 返回共享统计数据引用，避免热路径 clone `Arc`.
+    ///
+    /// 参数：无；返回值：借用；调用方不能把引用带出 Router 生命周期.
+    #[inline]
+    pub(crate) fn stats_ref(&self) -> &Arc<FlareStats> {
+        &self.stats
+    }
+
+    /// 返回构建时固定的绝对日志根目录（测试辅助）.
+    #[cfg(test)]
+    pub(crate) fn base_path(&self) -> &Path {
+        &self.base_path
+    }
+
     /// 标记 router 进入关停，拒绝新的动态 service.
     ///
-    /// 参数：无；返回值：无.
-    /// 先获取 `build_gate` 写锁，确保所有在途动态创建完成并发布后才置 closed；
-    /// 这样 shutdown 的 all_entries 能包含它们.
-    pub(crate) fn mark_closed(&self) {
+    /// 参数：`timeout` 是等待在途构建的总预算.
+    /// 返回值：所有在途构建在预算内退出为 true.
+    /// 先在发布锁内置 closed，再等待构建屏障；迟到的构建会在发布前看到 closed 并退出.
+    pub(crate) fn mark_closed(&self, timeout: Duration) -> bool {
         if self.forked.load(Ordering::Acquire) {
             self.closed.store(true, Ordering::Release);
             crate::logger::clear_all_bindings();
-            return;
+            return true;
         }
-        // 与动态构建串行化.若 ensure_service 正在进行，先等它完成；随后 all_entries() 才能包含
-        // 新建 service.
-        let _build_gate = self
-            .build_gate
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.closed.store(true, Ordering::Release);
+        {
+            let _publish = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.closed.store(true, Ordering::Release);
+        }
         crate::logger::clear_all_bindings();
+        self.build_gate.close(timeout)
     }
 
     /// fork 子进程：丢弃继承的 router 状态.
@@ -464,6 +815,10 @@ pub(crate) struct ServiceEntry {
     pub(crate) backtrace_on_error: bool,
     /// 实例锁（可选）.
     lock: Option<Arc<InstanceLock>>,
+    /// 本 service 预留的路径身份键；动态移除时用于释放 owner 表.
+    path_keys: Vec<PathKeys>,
+    /// 生命周期状态：Active / Closing / Closed.
+    state: AtomicU8,
     /// 锁文件路径（可选）.
     lock_path: Option<std::path::PathBuf>,
     /// fork 后是否已丢弃.
@@ -472,8 +827,63 @@ pub(crate) struct ServiceEntry {
     lock_released: AtomicBool,
 }
 
+/// service 生命周期状态.
+///
+/// 变体：`Active` 可路由/可复用；`Closing` 已被 remove 选中，拒绝新 ensure；`Closed` 已关闭并
+/// 从路由表摘除.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum ServiceState {
+    /// 正常服务.
+    Active = 0,
+    /// 正在移除.
+    Closing = 1,
+    /// 已移除.
+    Closed = 2,
+}
+
+impl ServiceState {
+    /// 从原子值还原；未知值按 Closing 处理，保守拒绝复用.
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Active,
+            1 => Self::Closing,
+            _ => Self::Closed,
+        }
+    }
+}
+
 impl ServiceEntry {
-    /// 预过滤 tracing 级别.
+    /// 返回当前生命周期状态.
+    fn state(&self) -> ServiceState {
+        ServiceState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    /// 是否仍可作为 ensure 的结果.
+    pub(crate) fn is_active(&self) -> bool {
+        self.state() == ServiceState::Active
+    }
+
+    /// 标记为正在移除.
+    ///
+    /// 参数：无；返回值：本次是否从 Active 成功转为 Closing.
+    fn mark_closing(&self) -> bool {
+        self.state
+            .compare_exchange(
+                ServiceState::Active as u8,
+                ServiceState::Closing as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// 标记为已关闭.
+    fn mark_closed(&self) {
+        self.state
+            .store(ServiceState::Closed as u8, Ordering::Release);
+    }
+
     ///
     /// 参数：`level` 是 tracing 五级；返回值：是否可能被该 service 接受.
     /// 特殊处理 CRITICAL：CRITICAL 事件到达时是 ERROR，阈值也是 CRITICAL 时必须先放行，等`on_event`
@@ -513,12 +923,12 @@ impl ServiceEntry {
     /// 释放实例锁租约（幂等）.
     ///
     /// 参数：无；返回值：无.
-    /// 如果 writer 仍存活或已 fork/已释放，则保留锁，避免另一个进程并发写同一文件.
+    /// 如果 writer 仍可能写文件或已 fork/已释放，则保留锁，避免另一个进程并发写同一文件.
     pub(crate) fn release_lock(&self) {
         if self.discarded.load(Ordering::Acquire) {
             return;
         }
-        if self.logger.alive() {
+        if self.logger.alive() && !self.logger.is_stopped() {
             return;
         }
         if self.lock_released.swap(true, Ordering::AcqRel) {
@@ -528,32 +938,163 @@ impl ServiceEntry {
             release_instance_lock(path);
         }
     }
+
+    /// 关闭一个尚未发布或即将被丢弃的 service，并释放实例锁.
+    ///
+    /// 参数：`timeout` 是等待 writer 退出的预算.
+    /// 返回值：无.
+    /// 用于 `publish_dynamic` 被 shutdown 拒绝等“entry 不会再被路由”的路径；这些路径如果只 drop
+    /// `Arc`，writer 退出前 `release_lock` 会跳过，导致注册表永久持有 flock.
+    pub(crate) fn close_unpublished(&self, timeout: Duration) {
+        if self.logger.alive() {
+            let _ = self.logger.close_with_report(timeout);
+        }
+        self.release_lock();
+    }
 }
 
 impl Drop for ServiceEntry {
-    /// drop 时尽力释放实例锁.
+    /// drop 时关闭残留 writer 并释放实例锁.
     ///
     /// 参数：`self`；返回值：无.
-    /// 幂等；writer 仍存活时保留锁.
+    /// 幂等；正常关停已停止 writer 时不会阻塞。对未显式 close 就失去最后一个引用的 entry，
+    /// 这里做最后一次有界收尾，避免 writer 存活期间 `release_lock` 跳过而永久占用 flock.
     fn drop(&mut self) {
+        if self.logger.alive() && !self.logger.is_stopped() {
+            let _ = self.logger.close_with_report(Duration::from_secs(2));
+        }
         self.release_lock();
+    }
+}
+
+/// 文件路径的冲突比较键.
+///
+/// 字段：`path` 总是存在，是规范化绝对路径；`inode` 只在该路径当前存在且平台是 Unix 时有值.
+/// 两个键必须同时登记：只用 inode 会让“构建时不存在、运行期已存在”的同一路径得到不同身份，
+/// 从而漏掉动态 service 与静态 service 的双 writer 冲突.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PathKeys {
+    /// 规范化绝对路径；Windows 额外转小写，避免 `App.LOG`/`app.log` 大小写冲突.
+    path: PathBuf,
+    /// Unix 设备/inode；用于识别 hardlink/symlink 指向的同一对象.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    inode: Option<(u64, u64)>,
+}
+
+/// 文件路径 owner 表.
+///
+/// 字段：`paths` 是规范路径索引；`inodes` 是 Unix inode 索引.
+/// 两者都必须检查：路径索引覆盖“同一路径不同时间是否存在”，inode 索引覆盖 hardlink/symlink
+/// 别名.
+#[derive(Default)]
+struct PathRegistry {
+    paths: HashMap<PathBuf, String>,
+    inodes: HashMap<(u64, u64), String>,
+}
+
+impl PathRegistry {
+    /// 检查一组路径键是否已被其他 service 占用.
+    ///
+    /// 参数：`keys` 是待预留路径；返回值：冲突时的 owner 与展示用路径.
+    fn conflict(&self, keys: &[PathKeys]) -> Option<(String, PathBuf)> {
+        for key in keys {
+            if let Some(owner) = self.paths.get(&key.path) {
+                return Some((owner.clone(), key.path.clone()));
+            }
+            if let Some(inode) = key.inode {
+                if let Some(owner) = self.inodes.get(&inode) {
+                    return Some((owner.clone(), key.path.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// 原子地检查并登记一组路径键.
+    ///
+    /// 参数：`keys` 是路径键；`owner` 是 service 名.
+    /// 返回值：冲突返回 `(owner, path)`，否则写入两个索引.
+    fn reserve(&mut self, keys: &[PathKeys], owner: &str) -> Result<(), (String, PathBuf)> {
+        if let Some(conflict) = self.conflict(keys) {
+            return Err(conflict);
+        }
+        for key in keys {
+            self.paths.insert(key.path.clone(), owner.to_string());
+            if let Some(inode) = key.inode {
+                self.inodes.insert(inode, owner.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// 释放一组路径键；只删除仍属于该 owner 的条目.
+    ///
+    /// 参数：`keys` 是预留时返回的键；`owner` 是 service 名.
+    fn release(&mut self, keys: &[PathKeys], owner: &str) {
+        for key in keys {
+            if self
+                .paths
+                .get(&key.path)
+                .is_some_and(|current| current == owner)
+            {
+                self.paths.remove(&key.path);
+            }
+            if let Some(inode) = key.inode {
+                if self
+                    .inodes
+                    .get(&inode)
+                    .is_some_and(|current| current == owner)
+                {
+                    self.inodes.remove(&inode);
+                }
+            }
+        }
     }
 }
 
 /// 把路径转成冲突比较键.
 ///
 /// 参数：`path` 是配置推导出的文件路径.
-/// 返回值：Windows 使用小写字符串，其他平台使用原 `PathBuf`.
-/// Windows 文件系统通常大小写不敏感；只按 `PathBuf` 比较会漏掉 `App.LOG`/`app.log` 这类冲突.
-/// 路径来自配置字符串，`to_string_lossy` 的极小概率非 UTF-8 情况按可见文本比较，宁可拒绝歧义配置.
-fn path_identity(path: &Path) -> PathBuf {
+/// 返回值：规范绝对路径 + 可选的 Unix inode.
+/// 规范化必须优先于存在性判断，否则同一路径在文件创建前后会得到不同键.
+fn path_keys(path: &Path) -> PathKeys {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let resolved = std::fs::canonicalize(path).or_else(|_| {
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        let file_name = path.file_name().map(PathBuf::from).unwrap_or_default();
+        std::fs::canonicalize(parent).map(|parent| {
+            if file_name.as_os_str().is_empty() {
+                parent
+            } else {
+                parent.join(file_name)
+            }
+        })
+    });
+    let mut resolved = resolved.unwrap_or(absolute);
     #[cfg(windows)]
     {
-        PathBuf::from(path.to_string_lossy().to_lowercase())
+        resolved = PathBuf::from(resolved.to_string_lossy().to_lowercase());
     }
-    #[cfg(not(windows))]
-    {
-        path.to_path_buf()
+    let inode = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path)
+                .ok()
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
+    PathKeys {
+        path: resolved,
+        inode,
     }
 }
 
@@ -561,15 +1102,15 @@ fn path_identity(path: &Path) -> PathBuf {
 ///
 /// 参数：`base_path` 根目录；`config` 是 service 配置.
 /// 返回值：所有 shard 的 log/error 路径身份键；`files=false` 时为空.
-fn service_path_keys(base_path: &Path, config: &ServiceConfig) -> Vec<PathBuf> {
+fn service_path_keys(base_path: &Path, config: &ServiceConfig) -> Vec<PathKeys> {
     if !config.files {
         return Vec::new();
     }
     let shards = config.shards.max(1);
     let mut keys = Vec::with_capacity(shards * 2);
     for shard in 0..shards {
-        keys.push(path_identity(&config.log_path_for_shard(base_path, shard)));
-        keys.push(path_identity(
+        keys.push(path_keys(&config.log_path_for_shard(base_path, shard)));
+        keys.push(path_keys(
             &config.error_log_path_for_shard(base_path, shard),
         ));
     }
@@ -579,7 +1120,7 @@ fn service_path_keys(base_path: &Path, config: &ServiceConfig) -> Vec<PathBuf> {
 /// 校验所有静态 service 的实际文件路径互不冲突.
 ///
 /// 参数：`base_path` 是日志根目录；`configs` 是本次构建会创建文件的 service 配置.
-/// 返回值：无冲突时返回路径键到 owner 的映射；冲突返回 `FlareError::Config`.
+/// 返回值：无冲突时返回路径 owner 表；冲突返回 `FlareError::Config`.
 /// 必须比较“解析后的 log/error 路径 × shard”，不能只比较 service 名/target:
 /// `name_as_folder(false)` 时 `app` 的错误文件与 `app_error` 的常规文件可能是同一路径；两个 writer
 /// 会各自持有 fd、轮转状态并互相 rename，属于构建期即可判定的数据损坏.
@@ -587,8 +1128,8 @@ fn service_path_keys(base_path: &Path, config: &ServiceConfig) -> Vec<PathBuf> {
 fn validate_unique_log_paths(
     base_path: &Path,
     configs: &[&ServiceConfig],
-) -> Result<HashMap<PathBuf, String>, FlareError> {
-    let mut owners: HashMap<PathBuf, String> = HashMap::new();
+) -> Result<PathRegistry, FlareError> {
+    let mut registry = PathRegistry::default();
     for config in configs {
         let shards = config.shards.max(1);
         for shard in 0..shards {
@@ -597,20 +1138,19 @@ fn validate_unique_log_paths(
                 ("error", config.error_log_path_for_shard(base_path, shard)),
             ];
             for (kind, path) in paths {
-                let key = path_identity(&path);
-                if let Some(other) = owners.get(&key) {
+                let key = path_keys(&path);
+                if let Err((owner, _conflict_path)) = registry.reserve(&[key], &config.name) {
                     return Err(FlareError::Config(format!(
                         "log path conflict: service {:?} {kind} path {} is also used by service {:?}",
                         config.name,
                         path.display(),
-                        other
+                        owner
                     )));
                 }
-                owners.insert(key, config.name.clone());
             }
         }
     }
-    Ok(owners)
+    Ok(registry)
 }
 
 /// 构建 router、layer 与 guard.
@@ -629,6 +1169,15 @@ pub(crate) fn build(
     max_dynamic_services: usize,
     json_lines: bool,
 ) -> Result<(FlareLayer, FlareGuard), FlareError> {
+    // 路径身份、实例锁和 sink 打开必须共享同一个绝对根目录.相对路径会在 build 后随 chdir
+    // 改变解析结果，导致校验/锁/实际写入目录不一致.
+    let base_path = std::path::absolute(&base_path).unwrap_or(base_path);
+    let hard_limit = crate::config::MAX_DYNAMIC_SERVICES_HARD;
+    if max_dynamic_services > hard_limit {
+        return Err(FlareError::Config(format!(
+            "max_dynamic_services {max_dynamic_services} exceeds hard limit {hard_limit}; split into multiple Routers"
+        )));
+    }
     for service in &services {
         service.validate()?;
     }
@@ -677,10 +1226,11 @@ pub(crate) fn build(
     }
     let reserved_paths = validate_unique_log_paths(&base_path, &path_configs)?;
 
+    let router_id = next_router_id();
     let mut entries = Vec::with_capacity(services.len() + usize::from(fallback_config.is_some()));
     let fallback = match fallback_config {
         Some(config) => {
-            let entry = build_service(&base_path, config, json_lines)?;
+            let entry = build_service(&base_path, config, json_lines, router_id)?;
             let entry = Arc::new(entry);
             entries.push(Arc::clone(&entry));
             Some(entry)
@@ -689,7 +1239,7 @@ pub(crate) fn build(
     };
     let mut routes = Vec::with_capacity(services.len());
     for service in services {
-        let entry = match build_service(&base_path, service, json_lines) {
+        let entry = match build_service(&base_path, service, json_lines, router_id) {
             Ok(entry) => Arc::new(entry),
             Err(error) => {
                 // 后续 service 失败时，前面的 runtime 和实例锁已经创建.返回配置错误前必须关闭
@@ -702,29 +1252,25 @@ pub(crate) fn build(
         entries.push(entry);
     }
     routes.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
-    let mut names = std::collections::HashMap::with_capacity(entries.len() * 2);
-    // 名字冲突时 service name 优先于 target alias；否则动态 logger 名可能按配置顺序
-    // 解析到不相关的 service.
+    let mut names = HashMap::with_capacity(entries.len());
+    let mut targets = HashMap::with_capacity(entries.len());
+    // service name 与 target alias 分表保存；route_name 中 name 优先，保持既有公共语义.
     for entry in &entries {
-        names
-            .entry(entry.name.clone())
-            .or_insert_with(|| Arc::clone(entry));
-    }
-    for entry in &entries {
-        names
-            .entry(entry.target.clone())
-            .or_insert_with(|| Arc::clone(entry));
+        names.insert(entry.name.clone(), Arc::clone(entry));
+        targets.insert(entry.target.clone(), Arc::clone(entry));
     }
 
     let state = ArcSwap::from_pointee(RouteTable {
+        router_id,
+        generation: next_generation(),
+        services: entries.clone(),
         routes,
         names,
-        fallback,
+        targets,
+        fallback: fallback.clone(),
     });
     let router = Arc::new(Router {
         state,
-        generation: AtomicU64::new(1),
-        entries,
         dynamic: Mutex::new(HashMap::new()),
         base_path,
         template,
@@ -733,9 +1279,10 @@ pub(crate) fn build(
         closed: AtomicBool::new(false),
         forked: AtomicBool::new(false),
         build_locks: std::array::from_fn(|_| Mutex::new(())),
-        build_gate: RwLock::new(()),
+        build_gate: BuildGate::new(),
         publish_lock: Mutex::new(()),
         reserved_builds: Mutex::new(0),
+        reserved_targets: Mutex::new(HashMap::new()),
         paths: Mutex::new(reserved_paths),
         json_lines,
         stats: Arc::new(FlareStats::default()),
@@ -761,13 +1308,14 @@ fn cleanup_entries(entries: &[Arc<ServiceEntry>]) {
 
 /// 构建单个 service 条目.
 ///
-/// 参数：`base_path` 根目录；`config` service 配置；`json_lines` 是否 JSON 输出.
+/// 参数：`base_path` 根目录；`config` service 配置；`json_lines` 是否 JSON 输出；`router_id` 是锁 owner.
 /// 返回值：`ServiceEntry` 或配置/IO/锁错误.
 /// 校验压缩必须有轮转；按需获取实例锁；失败时释放已获取的锁.
 fn build_service(
     base_path: &std::path::Path,
     config: ServiceConfig,
     json_lines: bool,
+    router_id: u64,
 ) -> Result<ServiceEntry, FlareError> {
     let rotation = config.rotation.to_core()?;
     if matches!(config.rotation, FlareRotation::Never) && config.compression.is_some() {
@@ -777,6 +1325,29 @@ fn build_service(
         )));
     }
 
+    let shards = config.shards.max(1);
+    let file_count = usize::from(config.instance_lock)
+        + if config.files {
+            shards
+                .saturating_mul(2)
+                .saturating_add(usize::from(config.compression.is_some()))
+        } else {
+            0
+        };
+    let file_permit = if file_count == 0 {
+        None
+    } else {
+        Some(Arc::new(FilePermit::try_acquire(file_count).ok_or_else(
+            || {
+                FlareError::Config(format!(
+                    "service {:?}: process log file descriptor limit reached ({file_count} requested)",
+                    config.name
+                ))
+            },
+        )?))
+    };
+
+    let path_keys = service_path_keys(base_path, &config);
     let lock_path = if config.instance_lock {
         let mut name = config.log_path(base_path).into_os_string();
         name.push(".lock");
@@ -785,11 +1356,17 @@ fn build_service(
         None
     };
     let lock = match &lock_path {
-        Some(path) => Some(acquire_instance_lock(path)?),
+        Some(path) => Some(acquire_instance_lock_owned(path, router_id)?),
         None => None,
     };
 
-    let result = build_service_logger(base_path, &config, rotation, json_lines);
+    let result = build_service_logger(
+        base_path,
+        &config,
+        rotation,
+        json_lines,
+        file_permit.clone(),
+    );
     match result {
         Ok(logger) => Ok(ServiceEntry {
             name: config.name.clone(),
@@ -798,6 +1375,8 @@ fn build_service(
             logger,
             backtrace_on_error: config.backtrace_on_error,
             lock,
+            path_keys,
+            state: AtomicU8::new(ServiceState::Active as u8),
             lock_path,
             discarded: AtomicBool::new(false),
             lock_released: AtomicBool::new(false),
@@ -823,6 +1402,7 @@ fn build_service_logger(
     config: &ServiceConfig,
     rotation: Option<crate::engine::rotation::Rotation>,
     json_lines: bool,
+    file_permit: Option<Arc<FilePermit>>,
 ) -> Result<Logger, FlareError> {
     let shards = config.shards.max(1);
     let mut builder = LoggerBuilder::new(&config.name)
@@ -830,7 +1410,8 @@ fn build_service_logger(
         .queue_size(config.queue_size)
         .overflow(config.overflow.to_engine())
         .json_lines(json_lines)
-        .shards(shards);
+        .shards(shards)
+        .process_file_permit(file_permit);
     if let Some(rate) = config.rate_limit {
         builder = builder.rate_limit(rate);
     }
@@ -899,6 +1480,131 @@ mod tests {
     use super::*;
     use crate::format::TextFormat;
 
+    /// 验证 Unix 上同一 inode 的不同路径被视为同一文件.
+    ///
+    /// 参数：无；断言：hardlink 与 symlink 身份相同，防止词法路径绕过双 writer 防护.
+    #[cfg(unix)]
+    #[test]
+    fn path_identity_detects_hardlinks_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-router-inode-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.log");
+        std::fs::write(&source, b"x").unwrap();
+        let hard = dir.join("hard.log");
+        std::fs::hard_link(&source, &hard).unwrap();
+        let soft = dir.join("soft.log");
+        std::os::unix::fs::symlink(&source, &soft).unwrap();
+        assert_eq!(path_keys(&source).inode, path_keys(&hard).inode);
+        assert_eq!(path_keys(&source).inode, path_keys(&soft).inode);
+        // 路径键也必须是同一规范目标，防止只靠 inode 才会漏掉“文件尚未创建”的时间窗.
+        assert_eq!(path_keys(&source).path, path_keys(&soft).path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证相对 base_path 在构建时固定为绝对路径.
+    ///
+    /// 参数：无.
+    /// 断言：Router 保存的根目录是绝对路径，后续 chdir 不会改变写入/锁/身份判断.
+    #[test]
+    fn relative_base_path_is_frozen_to_absolute() {
+        let template = ServiceConfig::new("flare")
+            .target("flare")
+            .rotation(FlareRotation::Never);
+        let (_layer, guard) = build(
+            PathBuf::from("relative-flare-test"),
+            TextFormat::default(),
+            template,
+            Vec::new(),
+            UnknownTarget::Fallback,
+            1,
+            false,
+        )
+        .unwrap();
+        assert!(guard.router().base_path().is_absolute());
+        drop(guard);
+    }
+
+    /// 验证 Closing service 不会被 ensure 复用.
+    ///
+    /// 参数：无.
+    /// 断言：进入 Closing 后 ensure 返回明确错误；remove_service 仍能完成清理.
+    #[test]
+    fn closing_service_is_not_reused_by_ensure() {
+        let dir = std::env::temp_dir().join(format!("flare-router-closing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let template = ServiceConfig::new("flare")
+            .target("flare")
+            .rotation(FlareRotation::Never);
+        let (_layer, guard) = build(
+            dir.clone(),
+            TextFormat::default(),
+            template,
+            Vec::new(),
+            UnknownTarget::Create,
+            8,
+            false,
+        )
+        .unwrap();
+        let router = guard.router();
+        let entry = router.ensure_service("closing").expect("dynamic service");
+        entry.mark_closing();
+        let error = match router.ensure_service("closing") {
+            Ok(_) => panic!("closing service must not be reused"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("being removed"), "{error}");
+        assert!(guard
+            .remove_service("closing", Some(Duration::from_secs(2)))
+            .unwrap());
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证未发布 entry 的有界关闭会归还实例锁.
+    ///
+    /// 参数：无.
+    /// 断言：`close_unpublished` 后，另一个 owner 能立即获取同一锁文件.
+    #[test]
+    fn closing_unpublished_entry_releases_instance_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("flare-router-unpublished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = ServiceConfig::new("unpublished")
+            .target("unpublished")
+            .rotation(FlareRotation::Never);
+        config.name_as_folder = false;
+        config.instance_lock = true;
+        let entry = build_service(&dir, config, false, 7).expect("service builds");
+        let lock_path = entry.lock_path.clone().expect("instance lock path");
+        entry.close_unpublished(Duration::from_secs(2));
+        let second = acquire_instance_lock_owned(&lock_path, 8)
+            .expect("unpublished entry must release its instance lock");
+        release_instance_lock(&lock_path);
+        drop(second);
+        drop(entry);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证关停屏障在活跃构建存在时按预算超时，并在构建退出后完成.
+    ///
+    /// 参数：无；断言：短预算返回 false，不无限等待；释放 active guard 后 close 成功.
+    #[test]
+    fn build_gate_close_is_bounded_and_completes_after_active_build() {
+        let gate = BuildGate::new();
+        let active = gate.begin().expect("gate opens");
+        assert!(!gate.close(Duration::from_millis(10)));
+        drop(active);
+        assert!(gate.close(Duration::from_secs(1)));
+        assert!(gate.begin().is_err(), "closed gate must reject new builds");
+    }
+
     /// 锁定精确 find 与前缀 route_in 的优先级：
     /// 动态 service 未创建前，app.child 路由到静态 app；创建后，精确键优先.
     #[test]
@@ -938,6 +1644,53 @@ mod tests {
             &router.route_name("app.child").expect("exact route"),
             &child
         ));
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证文件创建前后同一路径仍被视为冲突.
+    ///
+    /// 参数：无.
+    /// 断言：静态 `svc` 已写出 `svc_error.log` 后，动态 `svc_error` 的普通文件不能再复用该路径.
+    /// 该用例覆盖“构建期 Path 键、运行期 Inode 键”混用导致的双 writer 缺口.
+    #[test]
+    fn rejects_dynamic_path_after_file_creation_changes_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-router-mixed-identity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut service = ServiceConfig::new("svc")
+            .target("svc")
+            .rotation(FlareRotation::Never);
+        service.name_as_folder = false;
+        let mut template = ServiceConfig::new("flare")
+            .target("flare")
+            .rotation(FlareRotation::Never);
+        template.name_as_folder = false;
+        let (_layer, guard) = build(
+            dir.clone(),
+            TextFormat::default(),
+            template,
+            vec![service],
+            UnknownTarget::Create,
+            8,
+            false,
+        )
+        .unwrap();
+        let router = guard.router();
+        let entry = router.find("svc").expect("static service");
+        assert!(entry.logger.log(Level::Error, "create error file"));
+        assert!(entry.logger.flush(Duration::from_secs(2)));
+        assert!(dir.join("svc_error.log").exists());
+
+        let error = match router.ensure_service("svc_error") {
+            Ok(_) => panic!("dynamic service must not share the static error file"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("log path conflict"), "{error}");
 
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);

@@ -36,7 +36,8 @@ Python、PyO3 或 `tracing-appender`。
 - **生产者不碰磁盘**：事件线程只做级别过滤、span 与字段收集、格式化和入队。每个 service
   有自己的有界队列和 writer 线程。
 - **有界队列**：`queue_size` 限制记录数，`max_queued_bytes` 限制估算字节数。`overflow`
-  可以丢弃新记录并计数，也可以在直接调用引擎时按超时阻塞；`rate_limit` 限制每秒入队数。
+  可以丢弃新记录并计数，也可以在直接调用引擎时按超时阻塞（上限 5 秒）；`rate_limit`
+  限制每秒入队数。
 - **高吞吐批量路径**：`log_many` 接受预格式化记录，`log_preformatted_block` 接受最多
   8 MiB 的已拼接行块，绕过 tracing 分发和模板。
 - **轮转与压缩**：支持按午夜、小时、分钟或大小轮转，按 `keep` 保留归档；gzip、zstd、lz4
@@ -174,10 +175,10 @@ log.critical("payment gateway is down");
 | `flush_each` | `true` | 每个 writer 批次后 flush |
 | `file_buffer_size` | `64 KiB` | `BufWriter` 容量 |
 | `sync_on_flush` / `sync_each_batch` | `false` / `false` | 显式 flush / 每批后 fsync |
-| `overflow` | `Drop` | 丢弃新记录，或按超时阻塞 |
+| `overflow` | `Drop` | 丢弃新记录，或按超时阻塞（最长 5 秒） |
 | `rate_limit` | `None` | 每秒入队上限 |
 | `shards` | `1` | writer、队列和文件的并行分片数，最大 16 |
-| `instance_lock` | `false` | 单实例锁文件 |
+| `instance_lock` | `false` | 单实例锁文件；同进程第二个 Router 使用同一路径会被拒绝 |
 | `follow_symlinks` | `false` | 是否允许日志路径跟随符号链接 |
 | `backtrace_on_error` | `false` | 为 ERROR 和 CRITICAL 捕获堆栈 |
 
@@ -258,7 +259,8 @@ log.log(FlareLevel::Info, "explicit level");
 ```
 
 - `get_logger` 和 `get_handler` 使用进程级注册表，同名返回同一对象。注册表最多缓存
-  65,536 个名称，超出后返回未缓存的 facade，避免名称增长造成无界内存占用。
+  65,536 个名称；超过 1,024 字节或超过 64 段（按 `.` 分隔）的名称不进入缓存，避免用户输入
+  把注册表内存和父链构建成本撑大。未缓存名称仍可正常发日志，只是每次查询都会得到新的 facade。
 - `Logger::new(name)` 不进入注册表，也不会创建 service，只适合已确认 service 存在的场景。
 - `get_logger` 会忽略创建错误；需要错误时使用 `try_get_logger`。
 - 同步方法使用 `#[track_caller]` 记录业务调用点的文件与行号。`module_chain` 从源文件路径
@@ -302,7 +304,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `guard.logger(name)` 会同步打开文件并启动 writer，只应在启动阶段或管理路径调用。动态
-service 默认上限为 1,024，可通过 `max_dynamic_services` 调整。
+service 默认上限等于全进程 writer 线程预算（256），可通过 `max_dynamic_services` 调低，
+但单个 Router 的硬上限是 1024。该预算由所有 Router 与 shard 共享，因此实际可用数量可能
+更低。使用
+`guard.remove_service(name, timeout)` 可关闭空闲动态 service，并释放名称、target、路径、
+锁、文件描述符与 writer 线程预算；移除后同名可以再次创建。移除超时会让 service 停留在
+`Closing` 状态：`logger(name)` 会返回明确的“正在移除”错误，重试 `remove_service` 成功前
+不能复用该名称。创建失败次数记录在 `guard.stats().service_creation_failures`，
+`guard.health().resources` 给出当前 writer 线程与文件描述符预算占用及有效上限。
 
 ### 批量写入
 
@@ -357,8 +366,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - tracing 路径上的入队始终非阻塞，即使配置了 `Overflow::Block`；该策略只影响直接调用
   引擎的路径。
 - 生命周期方法（`flush`、`shutdown`）仍是同步的队列屏障，应在请求热路径之外调用。
-- 在 writer 线程上运行的回调里调用 `flush`、`close` 或 `shutdown` 会被拒绝（返回
-  `false`），不会等待 writer 自身。
+- 在任意 Flare writer 线程上运行的回调里调用 `flush`、`close` 或 `shutdown` 会被拒绝
+  （返回 `false`），不会等待 writer。
+- Flare writer 线程不能向任何 Flare logger 入队：这类记录按 reentrant 丢弃并计数，
+  避免 sink 内跨 logger 写入形成等待环。
 
 ### 轮转与压缩
 
@@ -386,7 +397,9 @@ let zstd = ServiceConfig::new("zstd")
 - 大小轮转从 `.1` 开始编号，达到 `keep` 后删除最旧归档。
 - 压缩在轮转后由后台线程执行，单个 sink 和整个进程的并发都有上限；压缩失败时保留明文
   归档并记录告警。
-- `flush` 和 `close` 会等待在途压缩；大小轮转也会等待，纯时间轮转不会阻塞 writer。
+- `flush` 不再等待归档压缩，只保证当前文件缓冲落盘；`close` 对在途压缩做有界等待
+  （5 秒），超时后保留明文归档。大小轮转遇到在途压缩覆盖本次移位步骤时跳过本轮，
+  writer 继续写当前文件。
 - 选择未启用 feature 的 codec 会在配置校验阶段返回错误。
 
 ### JSON Lines
@@ -454,7 +467,11 @@ let report = guard.shutdown_report(Some(Duration::from_secs(10)));
 关停顺序为：拒绝新记录、等待在途生产者、排空队列、flush、close、停止 writer 线程。
 
 Unix fork 子进程在继续使用日志前必须调用 `guard.after_fork_child()`。该调用会丢弃继承
-的 writer 缓冲和 sink 句柄，并且不会释放父进程的实例锁。子进程应重新构建配置。
+的 writer 缓冲和 sink 句柄（包括队列满时暂存的待关闭 sink），不会释放父进程的实例锁，
+并重置继承的进程资源预算（writer 线程、文件描述符、队列容量、压缩槽位），避免父进程持有
+的 permit 挤占子进程额度。重复调用只清空 service 绑定，不再重置子进程自己的预算。子进程
+应重新构建配置；在子进程中构建的 Router 可以照常注册为 `Logger::get_logger` 的默认
+router。
 
 ### 健康检查
 

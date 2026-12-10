@@ -56,6 +56,56 @@ fn get_logger_rebinds_after_router_replacement() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// 已有 facade 在 Router 替换后即使不再调用 get_logger，也不能继续写旧 service.
+#[test]
+fn existing_facade_rejects_stale_binding_without_refresh() {
+    let _test_guard = TEST_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root = std::env::temp_dir().join(format!("flare-rebind-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let first = root.join("first");
+    let second = root.join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+
+    let (_layer1, guard1) = FlareConfig::new()
+        .base_path(&first)
+        .queue_size(64)
+        .unknown_target(UnknownTarget::Create)
+        .build()
+        .unwrap();
+    guard1.register_default_router();
+    let log = Logger::get_logger("stale");
+    assert_eq!(
+        log.log_many(vec![FlareRecord::new(FlareCoreLevel::Info, "first-router")]),
+        1
+    );
+    assert!(guard1.flush(Some(Duration::from_secs(10))));
+
+    let (_layer2, guard2) = FlareConfig::new()
+        .base_path(&second)
+        .queue_size(64)
+        .unknown_target(UnknownTarget::Create)
+        .build()
+        .unwrap();
+    guard2.register_default_router();
+    // 新 Router 中准备同名 service，但不刷新旧 facade；旧绑定必须被身份校验拒绝.
+    guard2.logger("stale").unwrap();
+    assert_eq!(
+        log.log_many(vec![FlareRecord::new(
+            FlareCoreLevel::Info,
+            "second-router"
+        )]),
+        1
+    );
+    assert!(guard2.flush(Some(Duration::from_secs(10))));
+    let second_text = std::fs::read_to_string(second.join("stale/stale.log")).unwrap();
+    assert!(second_text.contains("second-router"), "{second_text}");
+    drop((guard1, guard2));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// 已有 service 绑定在 shutdown 后不能绕过 closed 检查.
 #[test]
 fn bound_service_does_not_mask_shutdown_error() {

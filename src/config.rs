@@ -19,6 +19,12 @@ use crate::error::FlareError;
 use crate::format::{TextFormat, DEFAULT_DATE_FORMAT, DEFAULT_FORMAT};
 use crate::level::FlareLevel;
 
+/// 单个 Router 允许配置的动态 service 硬上限.
+///
+/// 路由发布使用“全量不可变快照 + 单发布锁”；超过该规模时每次发布复制的服务表成本过高，
+/// 应拆分多个 Router/进程，而不是继续放大单表.默认上限仍是 `MAX_PROCESS_WRITER_THREADS`.
+pub(crate) const MAX_DYNAMIC_SERVICES_HARD: usize = 1_024;
+
 /// 队列满策略.
 ///
 /// 参数/变体：`Drop` 立即丢弃并计 overload；`Block(Duration)` 最多等待给定时间.
@@ -29,7 +35,8 @@ pub enum FlareOverflow {
     /// 丢弃新记录并计 overload（默认；tracing layer 始终走非阻塞路径）.
     #[default]
     Drop,
-    /// 最多阻塞生产者 `Duration`；仅直接 `FlareLogger` 调用可观察，tracing 事件永不阻塞.
+    /// 最多阻塞生产者 `Duration`（上限 5 秒）；仅直接 `FlareLogger` 调用可观察，
+    /// tracing 事件永不阻塞.超过上限的配置在构建期被拒绝.
     Block(Duration),
 }
 
@@ -709,6 +716,16 @@ impl ServiceConfig {
                 )));
             }
         }
+        if let FlareOverflow::Block(timeout) = self.overflow {
+            if timeout > crate::engine::runtime::MAX_BLOCK_WAIT {
+                return Err(FlareError::Config(format!(
+                    "service {:?}: overflow block timeout {}ms exceeds limit {}ms",
+                    self.name,
+                    timeout.as_millis(),
+                    crate::engine::runtime::MAX_BLOCK_WAIT.as_millis()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1146,7 +1163,9 @@ impl FlareConfig {
     /// 创建默认根配置.
     ///
     /// 参数：无；返回值：base_path=`logs`、默认模板、fallback service `flare`、无显式 service、
-    /// `Fallback` 策略、动态上限 1024、文本输出的构建器.
+    /// `Fallback` 策略、动态上限等于进程 writer 预算、文本输出的构建器.
+    /// 设计原因：动态上限不应超过全进程 writer 线程硬上限，否则默认值会承诺实际无法兑现的容量；
+    /// 多 shard 或并存多个 Router 时，真实可用动态数还会更低，超出时以明确的资源错误拒绝.
     pub fn new() -> Self {
         Self {
             base_path: PathBuf::from("logs"),
@@ -1155,7 +1174,7 @@ impl FlareConfig {
             default: ServiceConfig::new("flare"),
             services: Vec::new(),
             unknown_target: UnknownTarget::Fallback,
-            max_dynamic_services: 1_024,
+            max_dynamic_services: crate::resource::MAX_PROCESS_WRITER_THREADS,
             json_lines: false,
         }
     }
@@ -1171,7 +1190,7 @@ impl FlareConfig {
         let mut config = Self::new()
             .base_path(base_path)
             .unknown_target(UnknownTarget::Create)
-            .max_dynamic_services(1_024);
+            .max_dynamic_services(crate::resource::MAX_PROCESS_WRITER_THREADS);
         config.default = LoggerConfig::new("flare").into_service();
         config.default.shards = 1;
         // 动态 service 可能成千上万；生产模板的 262k 队列会按 service 放大到数十 GiB.
@@ -1427,7 +1446,8 @@ impl FlareConfig {
 /// 返回值：合法为 `Ok(())`，否则配置错误.
 /// 规则：非空、不含 `/`/`\`/NUL、不是 `.`/`..`、不含控制字符；Windows 额外拒绝`:`、尾随点/空格和保
 /// 留设备名，防止越出日志目录或产生意外文件.
-fn validate_component(value: &str, what: &str) -> Result<(), FlareError> {
+/// 该函数同时供 `appender-lite` 校验文件名前缀，避免两套规则漂移.
+pub(crate) fn validate_component(value: &str, what: &str) -> Result<(), FlareError> {
     if value.is_empty() {
         return Err(FlareError::Config(format!("{what} must not be empty")));
     }
@@ -1493,6 +1513,25 @@ mod tests {
             );
         }
         assert!(validate_component("billing-api_1", "service name").is_ok());
+    }
+
+    /// 验证动态 service 硬上限在构建期生效.
+    ///
+    /// 参数：无；断言：超过硬上限的配置返回包含 "hard limit" 的配置错误.
+    #[test]
+    fn dynamic_service_hard_limit_is_enforced() {
+        let dir = std::env::temp_dir().join(format!("flare-config-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = match FlareConfig::new()
+            .base_path(&dir)
+            .max_dynamic_services(MAX_DYNAMIC_SERVICES_HARD + 1)
+            .build()
+        {
+            Ok(_) => panic!("config above hard limit must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("hard limit"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 验证低延迟/持久化预设的字段组合.

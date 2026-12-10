@@ -41,8 +41,8 @@ Python, PyO3, or `tracing-appender` dependency.
   fields, formats the record, and enqueues it. Each service has its own bounded queue and
   writer thread.
 - **Bounded queues**: `queue_size` limits records and `max_queued_bytes` limits estimated
-  bytes. `overflow` drops new records and counts them, or blocks for a bounded duration on
-  direct engine calls. `rate_limit` caps records per second.
+  bytes. `overflow` drops new records and counts them, or blocks for at most five seconds
+  on direct engine calls. `rate_limit` caps records per second.
 - **Batch paths for throughput**: `log_many` accepts preformatted records and
   `log_preformatted_block` accepts up to 8 MiB of already-joined lines, bypassing tracing
   dispatch and templates.
@@ -191,10 +191,10 @@ template. Either can be passed to `FlareConfig::service`.
 | `flush_each` | `true` | Flush after each writer batch |
 | `file_buffer_size` | `64 KiB` | `BufWriter` capacity |
 | `sync_on_flush` / `sync_each_batch` | `false` / `false` | fsync on explicit flush / every batch |
-| `overflow` | `Drop` | Drop new records, or block up to a duration |
+| `overflow` | `Drop` | Drop new records, or block for at most five seconds |
 | `rate_limit` | `None` | Per-second enqueue cap |
 | `shards` | `1` | Parallel writers, queues, and files (maximum 16) |
-| `instance_lock` | `false` | Single-instance lock file |
+| `instance_lock` | `false` | Single-instance lock file; a second Router on the same path in the same process is rejected |
 | `follow_symlinks` | `false` | Allow log paths to follow symbolic links |
 | `backtrace_on_error` | `false` | Capture a backtrace for ERROR and CRITICAL |
 
@@ -280,8 +280,10 @@ log.log(FlareLevel::Info, "explicit level");
 ```
 
 - `get_logger` and `get_handler` use a process-wide registry, so the same name returns the
-  same object. The registry caches at most 65,536 names; beyond that it returns an
-  uncached facade to keep memory bounded.
+  same object. The registry caches at most 65,536 names; names longer than 1,024 bytes or
+  deeper than 64 dot-separated segments are never cached, so user-supplied names cannot
+  grow registry memory or parent-chain work without bound. Uncached loggers still emit
+  normally, but each lookup returns a new facade.
 - `Logger::new(name)` never enters the registry and never creates a service. Use it only
   when the service already exists.
 - `get_logger` ignores creation errors; `try_get_logger` returns them.
@@ -327,8 +329,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `guard.logger(name)` opens files and starts a writer synchronously, so call it at startup
-or from a management path. The dynamic-service limit defaults to 1,024 and can be changed
-with `max_dynamic_services`.
+or from a management path. The dynamic-service limit defaults to the process-wide writer
+budget (256 threads) and can be lowered with `max_dynamic_services`; it cannot exceed the
+hard cap of 1,024 dynamic services per router. The writer budget is shared by every router
+and shard, so the effective count can be lower. Use
+`guard.remove_service(name, timeout)` to close an idle dynamic service and release its
+name, target, path, lock, file and writer-thread budget; the same name can be created
+again after removal. A timed-out removal leaves the service in the `Closing` state:
+`logger(name)` reports an explicit "being removed" error until the removal is retried and
+succeeds, and `remove_service` can be retried with a new timeout.
+Failed creation attempts are counted in `guard.stats().service_creation_failures`, and
+`guard.health().resources` reports current writer-thread and file-descriptor budget usage
+against the effective limits.
 
 ### Batching
 
@@ -387,8 +399,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   only affects direct engine calls.
 - Lifecycle calls (`flush`, `shutdown`) remain synchronous queue barriers. Call them
   outside request hot paths.
-- Calling `flush`, `close`, or `shutdown` from a callback running on a writer thread is
-  rejected (those calls return `false`) instead of waiting on the writer itself.
+- Calling `flush`, `close`, or `shutdown` from any callback running on a Flare writer
+  thread is rejected (those calls return `false`) instead of waiting on a writer.
+- A Flare writer thread must not enqueue into any Flare logger: such records are dropped
+  and counted as reentrant, so sinks cannot create cross-logger wait cycles.
 
 ### Rotation and compression
 
@@ -417,8 +431,10 @@ let zstd = ServiceConfig::new("zstd")
 - Compression runs on background threads after rotation. Per-sink and process-wide
   concurrency are bounded; if compression fails, the plain archive is kept and a warning
   is recorded.
-- `flush` and `close` wait for in-flight compression. Size rotation waits for it too;
-  time-only rotation does not block the writer.
+- `flush` does not wait for archive compression; it only makes the current file buffer
+  durable. `close` waits for in-flight compression for a bounded window (five seconds) and
+  then keeps the plain archives. Size rotation skips a round when in-flight compression
+  overlaps its shift steps, so the writer keeps writing to the current file.
 - Selecting a codec whose feature is disabled fails during configuration validation.
 
 ### JSON Lines
@@ -489,8 +505,12 @@ Shutdown order is: reject new records, wait for in-flight producers, drain the q
 flush, close, then stop the writer threads.
 
 On Unix, a forked child must call `guard.after_fork_child()` before logging again. This
-discards inherited writer buffers and sink handles and does not release the parent's
-instance lock. The child should rebuild its configuration.
+discards inherited writer buffers and sink handles (including sinks queued for removal)
+and does not release the parent's instance lock. It also resets inherited process resource
+budgets (writer threads, file descriptors, queue capacity, compression slots) so permits
+held by the parent do not starve the child; repeated calls only clear service bindings and
+do not reset the child's own budgets. The child should rebuild its configuration; a router
+built in the child can register as the default for `Logger::get_logger` as usual.
 
 ### Health
 

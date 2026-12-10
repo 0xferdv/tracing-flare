@@ -1,8 +1,8 @@
 //! 日志文件的进程级单实例锁.
 //!
 //! Unix 用 `flock`，Windows 用 `LockFileEx`；进程退出时内核自动释放.
-//! 同进程内通过全局路径注册表实现可重入租约：同一路径被多个 service 共享时，只有最后一个租约释放才
-//! 真正解锁，避免关闭一个 service 就让另一个 writer 失去锁.
+//! 同一 Router 内通过全局路径注册表实现可重入租约；不同 Router 即使同进程也拒绝共享同一路径，
+//! 避免热替换期间两个 writer 同时写同一文件.
 //!
 //! fork 子进程只关闭继承的文件描述符、绝不 `LOCK_UN`：内核锁属于父进程的 open file description，子
 //! 进程解锁会同时释放父进程的锁.
@@ -23,10 +23,11 @@ const OWNER_READ_DELAY: std::time::Duration = std::time::Duration::from_millis(2
 
 /// 一个路径的进程内锁实例.
 ///
-/// 字段：`path` 是规范化绝对路径；`file` 保存内核锁句柄；`forked` 表示已在子进程丢弃；`leases` 是进
-/// 程内租约计数，最后一个租约释放时才真正解锁.
+/// 字段：`path` 是规范化绝对路径；`owner_id` 是允许共享租约的 Router 身份；`file` 保存内核锁句柄；
+/// `forked` 表示已在子进程丢弃；`leases` 是进程内租约计数，最后一个租约释放时才真正解锁.
 pub(crate) struct InstanceLock {
     path: PathBuf,
+    owner_id: u64,
     file: Mutex<Option<File>>,
     forked: AtomicBool,
     leases: AtomicUsize,
@@ -53,14 +54,33 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 ///
 /// 参数：`path` 是锁文件路径.
 /// 返回值：共享 `InstanceLock` 或 `FlareError::Lock`.
-/// 同进程同路径返回同一句柄并增加租约；并发首次获取通过 `acquiring` 条件变量串行化，不会在持锁状态
-/// 打开第二个描述符.
+/// 未指定 owner 的调用使用测试 owner 0；生产路径通过 [`acquire_instance_lock_owned`] 隔离不同 Router.
+#[cfg(test)]
 pub(crate) fn acquire_instance_lock(path: &Path) -> Result<Arc<InstanceLock>, FlareError> {
+    acquire_instance_lock_owned(path, 0)
+}
+
+/// 获取带 Router owner 的实例锁.
+///
+/// 参数：`path` 是锁文件路径；`owner_id` 是当前 Router 的唯一身份.
+/// 返回值：共享 `InstanceLock` 或 `FlareError::Lock`.
+/// 同一 Router 可重入；不同 Router 即使同进程也不能共享同一路径的 writer，防止热替换期间双写.
+/// 并发首次获取通过 `acquiring` 条件变量串行化，不会在持锁状态打开第二个描述符.
+pub(crate) fn acquire_instance_lock_owned(
+    path: &Path,
+    owner_id: u64,
+) -> Result<Arc<InstanceLock>, FlareError> {
     let key = normalize(path);
     loop {
         {
             let held = lock(registry());
             if let Some(existing) = held.get(&key) {
+                if existing.owner_id != owner_id {
+                    return Err(FlareError::Lock(format!(
+                        "log path is already locked by another Router in this process: {}",
+                        key.display()
+                    )));
+                }
                 existing.leases.fetch_add(1, Ordering::AcqRel);
                 return Ok(Arc::clone(existing));
             }
@@ -76,9 +96,13 @@ pub(crate) fn acquire_instance_lock(path: &Path) -> Result<Arc<InstanceLock>, Fl
         }
         in_progress.insert(key.clone());
         drop(in_progress);
+        // 从插入占位到发布/失败之间任何返回路径都必须清理占位；否则同一路径的后续 acquire
+        // 会永久等待一个不存在的“正在获取”线程.
+        let _acquiring = AcquiringGuard { key: &key };
 
         let instance = Arc::new(InstanceLock {
             path: key.clone(),
+            owner_id,
             file: Mutex::new(None),
             forked: AtomicBool::new(false),
             leases: AtomicUsize::new(1),
@@ -90,15 +114,28 @@ pub(crate) fn acquire_instance_lock(path: &Path) -> Result<Arc<InstanceLock>, Fl
             held.entry(key.clone())
                 .or_insert_with(|| Arc::clone(&instance));
         }
-        {
-            let mut in_progress = lock(acquiring);
-            in_progress.remove(&key);
-            ready.notify_all();
-        }
         result?;
 
         let held = lock(registry());
         return Ok(Arc::clone(held.get(&key).expect("lock published")));
+    }
+}
+
+/// “正在获取”集合的 RAII 清理器.
+///
+/// 字段：`key` 是已插入占位的规范化路径.
+/// Drop 时移除占位并唤醒等待者；覆盖成功、错误和 panic 三类退出路径.
+struct AcquiringGuard<'a> {
+    key: &'a Path,
+}
+
+impl Drop for AcquiringGuard<'_> {
+    /// 清理占位；参数/返回值：无.
+    fn drop(&mut self) {
+        let (acquiring, ready) = acquiring_state();
+        let mut in_progress = lock(acquiring);
+        in_progress.remove(self.key);
+        ready.notify_all();
     }
 }
 
@@ -142,6 +179,15 @@ pub(crate) fn release_instance_lock(path: &Path) {
 /// 注册表锁可能被 fork 时的其他线程持有，因此用 `try_lock`；拿不到就直接返回，进程退出会关闭 fd.
 /// 绝不对继承句柄调用 `LOCK_UN`，否则会释放父进程的锁.
 pub(crate) fn close_all_after_fork() {
+    // 子进程继承了“正在获取”集合；父进程若在 fork 瞬间有线程处于获取流程，子进程必须先清空
+    // 占位并唤醒（单线程下无等待者），否则后续 acquire 会一直等待不存在的线程.
+    {
+        let (acquiring, ready) = acquiring_state();
+        if let Ok(mut in_progress) = acquiring.try_lock() {
+            in_progress.clear();
+            ready.notify_all();
+        }
+    }
     // fork 时全局注册表互斥锁可能被其他线程持有；不能让子进程在继承锁上永久阻塞.
     // 进程退出仍会关闭 fd.
     let Ok(mut held) = registry().try_lock() else {
@@ -191,7 +237,7 @@ impl InstanceLock {
         match try_lock(&file) {
             Ok(true) => {}
             Ok(false) => {
-                let owner = read_owner(&self.path);
+                let owner = read_owner(&file);
                 return Err(FlareError::Lock(format!(
                     "log file is already locked by another process{}{}: {}",
                     if owner.is_empty() { "" } else { " (pid=" },
@@ -308,30 +354,58 @@ fn open_lock_file(path: &Path) -> Result<File, FlareError> {
 /// 非 Unix 打开锁文件.
 ///
 /// 参数：`path`；返回值：File 或锁错误.
-/// 读写创建、不截断.
+/// 读写创建、不截断；Windows 上拒绝跟随 reparse point 并校验结果是常规文件，防止预置符号链接/
+/// 目录联接把锁写到其他位置.
 #[cfg(not(unix))]
 fn open_lock_file(path: &Path) -> Result<File, FlareError> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 锁路径可预测；打开链接本身而不是目标.若目标是链接，随后的常规文件校验会拒绝它.
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
         .open(path)
-        .map_err(|error| FlareError::Lock(error.to_string()))
+        .map_err(|error| FlareError::Lock(error.to_string()))?;
+    #[cfg(windows)]
+    {
+        // `FILE_FLAG_OPEN_REPARSE_POINT` 打开的是链接对象；目录联接/符号链接的文件类型
+        // 不是常规文件，必须拒绝，否则锁语义会被绕开.
+        let metadata = file
+            .metadata()
+            .map_err(|error| FlareError::Lock(error.to_string()))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(FlareError::Lock(format!(
+                "lock path is not a regular file: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(file)
 }
 
 /// 读取锁文件中记录的持有者 PID.
 ///
-/// 参数：`path` 是锁文件；返回值：PID 文本或空串.
+/// 参数：`file` 是已打开但加锁失败的锁句柄；返回值：纯数字 PID 文本或空串.
+/// 从已打开的句柄读取而不是按路径重开：失败与读取之间路径可能被替换成符号链接，
+/// 重开会让诊断读取跟随到锁文件之外的目标（TOCTOU）.
 /// 最多重试 5 次，因为刚获取锁的进程可能还没写完；纯诊断用途，失败不影响锁语义.
-fn read_owner(path: &Path) -> String {
+/// 只读取前 [`OWNER_READ_LIMIT`] 字节并校验全为 ASCII 数字：锁文件可能被外部进程/攻击者
+/// 改写，无界读取会放大内存，非数字内容还会把控制字符带进错误信息.
+fn read_owner(file: &File) -> String {
+    const OWNER_READ_LIMIT: u64 = 32;
     for attempt in 0..OWNER_READ_ATTEMPTS {
-        if let Ok(mut file) = File::open(path) {
-            let mut text = String::new();
-            if file.read_to_string(&mut text).is_ok() {
-                let text = text.trim().to_string();
-                if !text.is_empty() {
-                    return text;
+        if let Ok(mut handle) = file.try_clone() {
+            if handle.seek(SeekFrom::Start(0)).is_ok() {
+                let mut text = String::new();
+                let mut limited = handle.take(OWNER_READ_LIMIT);
+                if limited.read_to_string(&mut text).is_ok() {
+                    let text = text.trim();
+                    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return text.to_string();
+                    }
                 }
             }
         }
@@ -496,6 +570,77 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &third));
         release_instance_lock(&path);
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 验证不同 Router owner 不能同进程共享同一路径锁.
+    ///
+    /// 参数：无；断言：第二个 owner 获取失败；第一个释放后新 owner 可获取.
+    #[test]
+    fn different_router_owners_are_mutually_exclusive() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        let path = temp_path("owner");
+        let first = acquire_instance_lock_owned(&path, 11).unwrap();
+        let error = match acquire_instance_lock_owned(&path, 22) {
+            Ok(_) => panic!("different Router must not share a writer path"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("another Router"), "{error}");
+        drop(first);
+        release_instance_lock(&path);
+        let second = acquire_instance_lock_owned(&path, 22).unwrap();
+        release_instance_lock(&path);
+        drop(second);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 验证获取占位的 RAII 清理器在 drop 时移除占位.
+    ///
+    /// 参数：无；断言：构造前插入的路径在 guard drop 后不再存在.
+    #[test]
+    fn acquiring_guard_removes_placeholder_on_drop() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        let key = temp_path("acquiring-guard");
+        let (acquiring, _) = acquiring_state();
+        acquiring
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.clone());
+        {
+            let _acquiring = AcquiringGuard { key: &key };
+        }
+        assert!(
+            !acquiring
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&key),
+            "acquiring placeholder must be removed"
+        );
+        let _ = fs::remove_dir_all(key.parent().unwrap());
+    }
+
+    /// 验证 Windows 上符号链接锁文件被拒绝且目标未被截断.
+    ///
+    /// 参数：无；断言：能创建 symlink 时 acquire 返回错误，目标内容不变；无权限创建时跳过.
+    #[cfg(windows)]
+    #[test]
+    fn lock_file_rejects_reparse_point() {
+        use std::os::windows::fs::symlink_file;
+        let _guard = TEST_GUARD.lock().unwrap();
+        let path = temp_path("reparse");
+        let parent = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&parent).unwrap();
+        let target = parent.join("target.lock");
+        let link = parent.join("link.lock");
+        fs::write(&target, b"target-data").unwrap();
+        if symlink_file(&target, &link).is_err() {
+            // 普通用户/未开启开发者模式时没有创建符号链接的权限；该用例按平台能力跳过.
+            let _ = fs::remove_dir_all(&parent);
+            return;
+        }
+        let result = acquire_instance_lock(&link);
+        assert!(result.is_err(), "symlink lock path must be rejected");
+        assert_eq!(fs::read(&target).unwrap(), b"target-data");
+        let _ = fs::remove_dir_all(&parent);
     }
 
     /// 验证 Unix 锁文件权限为 0600.

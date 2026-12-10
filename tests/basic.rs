@@ -78,6 +78,95 @@ fn writes_to_service_folders_and_splits_errors() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// CRITICAL 控制字段不受普通字段上限影响.
+///
+/// 参数：无；断言：65/66 号普通字段按配额被丢弃（计数为 2），但 `flare_level=CRITICAL`
+/// 仍恢复严重级别并落错误文件.
+#[test]
+fn critical_control_field_survives_field_limit() {
+    let dir = temp_dir();
+    let (layer, guard) = FlareConfig::new()
+        .base_path(&dir)
+        .service(
+            ServiceConfig::new("critical-cap")
+                .target("critical-cap")
+                .level(FlareLevel::Critical)
+                .rotation(FlareRotation::Never),
+        )
+        .build()
+        .unwrap();
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::event!(
+            target: "critical-cap",
+            tracing::Level::ERROR,
+            f00 = 0_i64, f01 = 1_i64, f02 = 2_i64, f03 = 3_i64,
+            f04 = 4_i64, f05 = 5_i64, f06 = 6_i64, f07 = 7_i64,
+            f08 = 8_i64, f09 = 9_i64, f10 = 10_i64, f11 = 11_i64,
+            f12 = 12_i64, f13 = 13_i64, f14 = 14_i64, f15 = 15_i64,
+            f16 = 16_i64, f17 = 17_i64, f18 = 18_i64, f19 = 19_i64,
+            f20 = 20_i64, f21 = 21_i64, f22 = 22_i64, f23 = 23_i64,
+            f24 = 24_i64, f25 = 25_i64, f26 = 26_i64, f27 = 27_i64,
+            f28 = 28_i64, f29 = 29_i64, f30 = 30_i64, f31 = 31_i64,
+            f32 = 32_i64, f33 = 33_i64, f34 = 34_i64, f35 = 35_i64,
+            f36 = 36_i64, f37 = 37_i64, f38 = 38_i64, f39 = 39_i64,
+            f40 = 40_i64, f41 = 41_i64, f42 = 42_i64, f43 = 43_i64,
+            f44 = 44_i64, f45 = 45_i64, f46 = 46_i64, f47 = 47_i64,
+            f48 = 48_i64, f49 = 49_i64, f50 = 50_i64, f51 = 51_i64,
+            f52 = 52_i64, f53 = 53_i64, f54 = 54_i64, f55 = 55_i64,
+            f56 = 56_i64, f57 = 57_i64, f58 = 58_i64, f59 = 59_i64,
+            f60 = 60_i64, f61 = 61_i64, f62 = 62_i64, f63 = 63_i64,
+            f64 = 64_i64, f65 = 65_i64,
+            flare_level = "CRITICAL",
+            "critical after field cap"
+        );
+    });
+    assert!(guard.flush(Some(Duration::from_secs(10))));
+    let text = std::fs::read_to_string(dir.join("critical-cap/critical-cap_error.log")).unwrap();
+    assert!(text.contains("critical after field cap"), "{text}");
+    // 两个超出用户配额（64）的普通字段被丢弃；控制字段不占配额，因此计数恰为 2.
+    assert_eq!(guard.stats().fields_truncated, 2, "{:?}", guard.stats());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 超大消息在 layer 采集阶段就被拒绝，不再构造超过单条上限的 Record.
+///
+/// 参数：无；断言：事件未转发、layer `rejected` 与引擎 `drop_reasons.oversize` 各计 1.
+#[test]
+fn oversized_message_is_rejected_during_collection() {
+    let dir = temp_dir();
+    let (layer, guard) = FlareConfig::new()
+        .base_path(&dir)
+        .service(
+            ServiceConfig::new("oversize")
+                .target("oversize")
+                .rotation(FlareRotation::Never),
+        )
+        .build()
+        .unwrap();
+    let huge = "x".repeat(16 * 1024 * 1024 + 1);
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(target: "oversize", "{}", huge);
+    });
+    assert!(guard.flush(Some(Duration::from_secs(10))));
+    let stats = guard.stats();
+    assert_eq!(stats.forwarded, 0, "{stats:?}");
+    assert_eq!(stats.rejected, 1, "{stats:?}");
+    let health = guard.health();
+    let service = health
+        .services
+        .iter()
+        .find(|service| service.name == "oversize")
+        .unwrap();
+    assert_eq!(
+        service.snapshot.drop_reasons.oversize, 1,
+        "{:?}",
+        service.snapshot.drop_reasons
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 验证 CRITICAL 阈值会过滤普通 ERROR.
 ///
 /// 参数：无；断言：普通 error 不落错误文件，flare_critical 落盘.
@@ -413,7 +502,8 @@ fn config_errors_are_reported() {
 
 /// 验证压缩归档生成.
 ///
-/// 参数：无；断言：轮转后存在 `.gz` 归档，健康计数 compression_jobs 归零.
+/// 参数：无；断言：关闭（等待有界压缩窗口）后存在 `.gz` 归档.
+/// flush 不再等待归档压缩；只有 close 做有界等待，因此这里必须先释放 guard.
 #[cfg(feature = "compression-gzip")]
 #[test]
 fn compression_is_applied_to_rotated_archives() {
@@ -425,7 +515,7 @@ fn compression_is_applied_to_rotated_archives() {
                 .target("gz")
                 // 2048 字节只制造 1 个归档：本测试验证压缩链路，不需要压力测试.
                 // Windows 上每次归档 fsync 可能被 AV/文件系统放大到秒级；更小的轮转阈值会让
-                // 多次压缩的累计延迟超过 flush 预算，产生与环境相关的假失败.
+                // 多次压缩的累计延迟超过预算，产生与环境相关的假失败.
                 .rotation(FlareRotation::size(2048, 2))
                 .compression(tracing_flare::FlareCompression::Gzip),
         )
@@ -438,6 +528,7 @@ fn compression_is_applied_to_rotated_archives() {
         }
     });
     assert!(guard.flush(Some(Duration::from_secs(30))));
+    drop(guard);
     assert!(
         dir.join("gz/gz.log.1.gz").exists(),
         "rotated archive should be compressed"
@@ -477,7 +568,7 @@ fn compression_codec_requires_matching_feature() {
 
 /// 验证实例锁随 guard 生命周期获取/释放.
 ///
-/// 参数：无；断言：锁文件存在、第二次构建被拒绝、guard drop 后可重新构建.
+/// 参数：无；断言：锁文件存在、第二个 Router 同路径构建被拒绝、guard 关停后可重新构建.
 #[test]
 fn instance_lock_is_acquired_and_released_with_the_guard() {
     let dir = temp_dir();
@@ -492,10 +583,12 @@ fn instance_lock_is_acquired_and_released_with_the_guard() {
     let (_layer, guard) = config().build().unwrap();
     let lock_path = dir.join("locked/locked.log.lock");
     assert!(lock_path.exists(), "instance lock file must exist");
-    // 同进程内可重入.
-    let (_layer2, guard2) = config().build().unwrap();
+    // 同进程不同 Router 也不能双写同一路径；热替换必须先关闭旧 guard.
+    match config().build() {
+        Ok(_) => panic!("second Router must not share an active writer path"),
+        Err(error) => assert!(error.to_string().contains("another Router"), "{error}"),
+    }
     assert!(guard.shutdown(Some(Duration::from_secs(5))));
-    assert!(guard2.shutdown(Some(Duration::from_secs(5))));
     // 关停后锁被释放，新的构建可以重新获取它.
     let (_layer3, guard3) = config().build().unwrap();
     assert!(guard3.shutdown(Some(Duration::from_secs(5))));

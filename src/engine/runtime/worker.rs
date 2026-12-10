@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender};
 
-use super::{DropReason, Shared, Sink, BATCH_BYTES_MAX, BATCH_MAX, WRITER_ID};
+use super::{DropReason, QueueLease, Shared, SinkConfig, BATCH_BYTES_MAX, BATCH_MAX, WRITER_ID};
 use crate::engine::level::Level;
 use crate::engine::record::Record;
 
@@ -47,9 +47,8 @@ pub(super) enum Msg {
     Reopen(Sender<bool>),
     /// 关停哨兵：writer 排空队列、flush/close 全部 sink 后通过 ack 返回最终结果.
     Stop(Sender<bool>),
-    /// 由 `set_sinks_with_close_removed` 投递：在当前批次写完后再 close 被移除的 sink，避免与在途写
-    /// 并发.
-    CloseSink(Arc<dyn Sink>),
+    /// 被移除的 sink 配置；writer 在当前批次之后 close，错误仍进入该配置的观测环.
+    CloseSink(SinkConfig),
 }
 
 /// writer 线程复用的批处理临时缓冲.
@@ -99,20 +98,65 @@ impl WriteScratch {
     }
 }
 
+/// writer 端累计待归还的队列预算.
+///
+/// 字段：`shared` 是预算所有者；`records`/`bytes` 是已取走但尚未归还的量.
+/// 每处理完一批调用 [`Self::settle`]；若批次处理期间 panic，Drop 归还尚未结算的部分.
+/// 预算归还单点化，避免每个返回/panic 分支各自记得调用归还.
+struct PendingBudget<'a> {
+    shared: &'a Shared,
+    records: usize,
+    bytes: usize,
+}
+
+impl<'a> PendingBudget<'a> {
+    /// 创建空预算；参数 `shared` 是预算所有者.
+    fn new(shared: &'a Shared) -> Self {
+        Self {
+            shared,
+            records: 0,
+            bytes: 0,
+        }
+    }
+
+    /// 累加一条消息携带的预算；参数 `records`/`bytes` 是该消息预留量.
+    fn add(&mut self, records: usize, bytes: usize) {
+        self.records = self.records.saturating_add(records);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// 归还已结算的预算；参数/返回值：无.
+    /// 处理完成且记录已不再需要驻留时调用；重复调用是空操作.
+    fn settle(&mut self) {
+        if self.records != 0 || self.bytes != 0 {
+            self.shared.release_records(self.records, self.bytes);
+            self.records = 0;
+            self.bytes = 0;
+        }
+    }
+}
+
+impl Drop for PendingBudget<'_> {
+    /// panic 或提前返回时归还未结算预算；参数/返回值：无.
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
 /// 把一批记录分发给所有 sink.
 ///
 /// 参数：`shared` 是 logger 共享状态；`batch` 是本批连续记录；`scratch` 是复用的投递状态.
 /// 返回值：无.
 /// 每个 sink 只收到满足级别区间的记录；sink 错误/panic 被隔离，writer 继续处理后续 sink，最终按“是
-/// 否至少一个 sink 成功”更新 delivered/dropped 计数.
-fn write_batch(shared: &Shared, batch: &[Record], cost: usize, scratch: &mut WriteScratch) {
+/// 否至少一个 sink 成功”更新 delivered/dropped 计数.队列预算由调用方的 `PendingBudget` 在
+/// 本函数返回后归还，保证 I/O 期间内存仍然有界.
+fn write_batch(shared: &Shared, batch: &[Record], scratch: &mut WriteScratch) {
     if batch.is_empty() {
         return;
     }
     let sinks = shared.sinks.load_full();
     if sinks.is_empty() {
         shared.drop_after_enqueue(DropReason::NoSink, batch.len());
-        shared.release_records(batch.len(), cost);
         return;
     }
     // 按记录而不是按 sink 跟踪投递.一条记录只要被至少一个 sink 写出就不算 dropped，
@@ -146,9 +190,15 @@ fn write_batch(shared: &Shared, batch: &[Record], cost: usize, scratch: &mut Wri
         } else {
             selected.len()
         };
+        config.record_attempt(written);
+        let operation = if all_match {
+            "write_batch_all"
+        } else {
+            "write_batch"
+        };
         let failure = match result {
             Ok(Ok(())) => {
-                config.writes.fetch_add(written as u64, Ordering::Relaxed);
+                config.record_success(written);
                 if all_match {
                     scratch.outcomes.fill(Outcome::Delivered);
                 } else {
@@ -159,13 +209,15 @@ fn write_batch(shared: &Shared, batch: &[Record], cost: usize, scratch: &mut Wri
                 None
             }
             Ok(Err(error)) => {
-                config.errors.fetch_add(1, Ordering::Relaxed);
+                config.record_error(&error, operation, written);
                 shared.write_errors.add(1);
-                let _ = error;
                 Some(DropReason::WriteError)
             }
-            Err(_) => {
-                config.panics.fetch_add(1, Ordering::Relaxed);
+            Err(payload) => {
+                config.record_panic(payload.as_ref(), operation, written);
+                // panic 与返回错误同属“sink 调用失败”，全局计数口径保持一致；
+                // sink 维度仍用 panicked/panic_calls 区分原因.
+                shared.write_errors.add(1);
                 shared.sink_panics.add(1);
                 Some(DropReason::Panic)
             }
@@ -204,23 +256,19 @@ fn write_batch(shared: &Shared, batch: &[Record], cost: usize, scratch: &mut Wri
     shared.drop_after_enqueue(DropReason::WriteError, write_errors);
     shared.drop_after_enqueue(DropReason::Panic, panics);
     shared.drop_after_enqueue(DropReason::NoSink, no_sink);
-    // 队列预算覆盖从入队到 writer 尝试完所有 sink 的整个区间.只在 fan-out 之后释放，
-    // 保证 I/O 期间内存仍然有界.
-    shared.release_records(batch.len(), cost);
 }
 
 /// 把预格式化块分发给所有匹配级别的 sink.
 ///
-/// 参数：`shared` 是 logger 状态；`level` 是统一级别；`block` 是整块文本；`lines` 是逻辑行数；
-/// `cost` 是生产者预留的预算.
+/// 参数：`shared` 是 logger 状态；`level` 是统一级别；`block` 是整块文本；`lines` 是逻辑行数.
 /// 返回值：无.
 /// 语义：整块要么至少被一个 sink 成功接收（全部行计 delivered），要么整块计一次丢弃原因；
 /// 与逐条记录的多 sink 语义一致，不会因为第二个 sink 失败重复计数.
-fn write_preformatted_block(shared: &Shared, level: Level, block: &str, lines: usize, cost: usize) {
+/// 队列预算由调用方持有的 `QueueLease` 归还.
+fn write_preformatted_block(shared: &Shared, level: Level, block: &str, lines: usize) {
     let sinks = shared.sinks.load_full();
     if sinks.is_empty() {
         shared.drop_after_enqueue(DropReason::NoSink, lines);
-        shared.release_records(lines, cost);
         return;
     }
     let mut matched = false;
@@ -232,22 +280,22 @@ fn write_preformatted_block(shared: &Shared, level: Level, block: &str, lines: u
             continue;
         }
         matched = true;
+        config.record_attempt(lines);
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             config.sink.write_preformatted_block(level, block)
         }));
         match result {
             Ok(Ok(())) => {
                 delivered = true;
-                config.writes.fetch_add(lines as u64, Ordering::Relaxed);
+                config.record_success(lines);
             }
-            Ok(Err(_)) => {
-                config.errors.fetch_add(1, Ordering::Relaxed);
+            Ok(Err(error)) => {
+                config.record_error(&error, "write_preformatted_block", lines);
                 shared.write_errors.add(1);
                 failed = true;
             }
-            Err(_) => {
-                config.errors.fetch_add(1, Ordering::Relaxed);
-                config.panics.fetch_add(1, Ordering::Relaxed);
+            Err(payload) => {
+                config.record_panic(payload.as_ref(), "write_preformatted_block", lines);
                 shared.write_errors.add(1);
                 shared.sink_panics.add(1);
                 panicked = true;
@@ -265,7 +313,6 @@ fn write_preformatted_block(shared: &Shared, level: Level, block: &str, lines: u
     } else {
         shared.drop_after_enqueue(DropReason::NoSink, lines);
     }
-    shared.release_records(lines, cost);
 }
 
 /// 依次 flush 所有 sink；一个失败不阻止后面的 sink.
@@ -280,14 +327,13 @@ fn flush_sinks(shared: &Shared) -> bool {
         let result = panic::catch_unwind(AssertUnwindSafe(|| config.sink.flush()));
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                config.errors.fetch_add(1, Ordering::Relaxed);
+            Ok(Err(error)) => {
+                config.record_error(&error, "flush", 0);
                 shared.write_errors.add(1);
                 ok = false;
             }
-            Err(_) => {
-                config.errors.fetch_add(1, Ordering::Relaxed);
-                config.panics.fetch_add(1, Ordering::Relaxed);
+            Err(payload) => {
+                config.record_panic(payload.as_ref(), "flush", 0);
                 shared.write_errors.add(1);
                 shared.sink_panics.add(1);
                 ok = false;
@@ -309,14 +355,13 @@ fn reopen_sinks(shared: &Shared) -> bool {
         let result = panic::catch_unwind(AssertUnwindSafe(|| config.sink.reopen()));
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                config.errors.fetch_add(1, Ordering::Relaxed);
+            Ok(Err(error)) => {
+                config.record_error(&error, "reopen", 0);
                 shared.write_errors.add(1);
                 ok = false;
             }
-            Err(_) => {
-                config.errors.fetch_add(1, Ordering::Relaxed);
-                config.panics.fetch_add(1, Ordering::Relaxed);
+            Err(payload) => {
+                config.record_panic(payload.as_ref(), "reopen", 0);
                 shared.write_errors.add(1);
                 shared.sink_panics.add(1);
                 ok = false;
@@ -324,6 +369,41 @@ fn reopen_sinks(shared: &Shared) -> bool {
         }
     }
     ok
+}
+
+/// close 已被移除的 sink，并保留错误观测.
+///
+/// 参数：`shared` 提供当前 sink 表；`config` 是被移除的配置；返回值：是否成功（或已跳过）.
+/// 已移除的 sink 不再出现在 logger 聚合健康中，因此结果通过原配置的 `stats()` 观察.
+/// 表里仍引用同一统计身份或同一 sink 对象时跳过：`CloseSink` 可能与“重新加入同一配置”并发，
+/// 关闭仍在使用的 sink 会让其后的写入失败.
+pub(super) fn close_removed_sink(shared: &Shared, config: &SinkConfig) -> bool {
+    if shared.sinks.load().iter().any(|current| {
+        current.stats_id() == config.stats_id() || Arc::ptr_eq(&current.sink, &config.sink)
+    }) {
+        return true;
+    }
+    match panic::catch_unwind(AssertUnwindSafe(|| config.sink.close())) {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            config.record_error(&error, "close", 0);
+            false
+        }
+        Err(payload) => {
+            config.record_panic(payload.as_ref(), "close", 0);
+            false
+        }
+    }
+}
+
+/// 关闭队列满时暂存的被移除 sink.
+///
+/// 参数：`shared` 是 logger 共享状态；返回值：无.
+/// 只由 writer 或确认 writer 已退出的调用线程执行；每个配置独立做 panic 隔离.
+pub(super) fn close_pending_sinks(shared: &Shared) {
+    for config in shared.take_pending_close() {
+        close_removed_sink(shared, &config);
+    }
 }
 
 /// 依次 close 所有 sink.
@@ -338,14 +418,13 @@ fn close_sinks(shared: &Shared) -> bool {
         let result = panic::catch_unwind(AssertUnwindSafe(|| config.sink.close()));
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                config.errors.fetch_add(1, Ordering::Relaxed);
+            Ok(Err(error)) => {
+                config.record_error(&error, "close", 0);
                 shared.write_errors.add(1);
                 ok = false;
             }
-            Err(_) => {
-                config.errors.fetch_add(1, Ordering::Relaxed);
-                config.panics.fetch_add(1, Ordering::Relaxed);
+            Err(payload) => {
+                config.record_panic(payload.as_ref(), "close", 0);
                 shared.write_errors.add(1);
                 shared.sink_panics.add(1);
                 ok = false;
@@ -364,19 +443,23 @@ fn close_sinks(shared: &Shared) -> bool {
 fn drain_remaining(shared: &Shared, rx: &Receiver<Msg>, defer_stop: bool) -> Option<Sender<bool>> {
     let mut batch = Vec::with_capacity(BATCH_MAX);
     let mut scratch = WriteScratch::new();
+    let mut budget = PendingBudget::new(shared);
     let mut bytes = 0usize;
     let mut pending_stop = None;
+    close_pending_sinks(shared);
     loop {
         match rx.try_recv() {
             Ok(Msg::Record { record, cost }) => {
                 if !batch.is_empty()
                     && (batch.len() >= BATCH_MAX || bytes.saturating_add(cost) > BATCH_BYTES_MAX)
                 {
-                    write_batch(shared, &batch, bytes, &mut scratch);
+                    write_batch(shared, &batch, &mut scratch);
                     batch.clear();
+                    budget.settle();
                     bytes = 0;
                 }
                 bytes = bytes.saturating_add(cost);
+                budget.add(1, cost);
                 batch.push(record);
             }
             Ok(Msg::Batch {
@@ -387,16 +470,19 @@ fn drain_remaining(shared: &Shared, rx: &Receiver<Msg>, defer_stop: bool) -> Opt
                     && (batch.len().saturating_add(records.len()) > BATCH_MAX
                         || bytes.saturating_add(records_bytes) > BATCH_BYTES_MAX)
                 {
-                    write_batch(shared, &batch, bytes, &mut scratch);
+                    write_batch(shared, &batch, &mut scratch);
                     batch.clear();
+                    budget.settle();
                     bytes = 0;
                 }
                 bytes = bytes.saturating_add(records_bytes);
+                budget.add(records.len(), records_bytes);
                 batch.append(&mut records);
                 shared.recycle_batch(records);
                 if batch.len() >= BATCH_MAX || bytes >= BATCH_BYTES_MAX {
-                    write_batch(shared, &batch, bytes, &mut scratch);
+                    write_batch(shared, &batch, &mut scratch);
                     batch.clear();
+                    budget.settle();
                     bytes = 0;
                 }
             }
@@ -407,24 +493,29 @@ fn drain_remaining(shared: &Shared, rx: &Receiver<Msg>, defer_stop: bool) -> Opt
                 cost,
             }) => {
                 if !batch.is_empty() {
-                    write_batch(shared, &batch, bytes, &mut scratch);
+                    write_batch(shared, &batch, &mut scratch);
                     batch.clear();
+                    budget.settle();
                     bytes = 0;
                 }
-                write_preformatted_block(shared, level, &block, lines, cost);
+                // 块的预算由局部租约归还；调用内部 panic 时 Drop 也会归还.
+                let _lease = QueueLease::new(shared, lines, cost);
+                write_preformatted_block(shared, level, &block, lines);
             }
             Ok(Msg::Flush(ack)) => {
                 if !batch.is_empty() {
-                    write_batch(shared, &batch, bytes, &mut scratch);
+                    write_batch(shared, &batch, &mut scratch);
                     batch.clear();
+                    budget.settle();
                     bytes = 0;
                 }
                 let _ = ack.send(flush_sinks(shared));
             }
             Ok(Msg::Reopen(ack)) => {
                 if !batch.is_empty() {
-                    write_batch(shared, &batch, bytes, &mut scratch);
+                    write_batch(shared, &batch, &mut scratch);
                     batch.clear();
+                    budget.settle();
                     bytes = 0;
                 }
                 let _ = ack.send(reopen_sinks(shared));
@@ -438,21 +529,25 @@ fn drain_remaining(shared: &Shared, rx: &Receiver<Msg>, defer_stop: bool) -> Opt
                     let _ = ack.send(false);
                 }
             }
-            Ok(Msg::CloseSink(sink)) => {
+            Ok(Msg::CloseSink(config)) => {
                 // 先把已攒的记录写完，再 close 被移除的 sink，保证 close 之后不会再写它.
                 if !batch.is_empty() {
-                    write_batch(shared, &batch, bytes, &mut scratch);
+                    write_batch(shared, &batch, &mut scratch);
                     batch.clear();
+                    budget.settle();
                     bytes = 0;
                 }
-                let _ = panic::catch_unwind(AssertUnwindSafe(|| sink.close()));
+                close_removed_sink(shared, &config);
             }
             Err(_) => break,
         }
     }
     if !batch.is_empty() {
-        write_batch(shared, &batch, bytes, &mut scratch);
+        write_batch(shared, &batch, &mut scratch);
     }
+    budget.settle();
+    // 排空期间可能又有生产者因队列满转入暂存表；收尾前再补一次.
+    close_pending_sinks(shared);
     pending_stop
 }
 
@@ -502,11 +597,21 @@ pub(super) fn run_worker(shared: Arc<Shared>, rx: Receiver<Msg>) {
         // writer 已死，队列里剩余记录不会再被写.必须显式计数，否则 close 返回失败时
         // 监控只看得到 dropped=0；迟到的 Flush/Stop ack 回 false，避免调用方等满超时.
         let mut lost = 0usize;
+        let mut budget = PendingBudget::new(&shared);
         loop {
             match rx.try_recv() {
-                Ok(Msg::Record { .. }) => lost += 1,
-                Ok(Msg::Batch { records, .. }) => lost += records.len(),
-                Ok(Msg::PreformattedBlock { lines, .. }) => lost += lines,
+                Ok(Msg::Record { cost, .. }) => {
+                    lost += 1;
+                    budget.add(1, cost);
+                }
+                Ok(Msg::Batch { records, cost }) => {
+                    lost += records.len();
+                    budget.add(records.len(), cost);
+                }
+                Ok(Msg::PreformattedBlock { lines, cost, .. }) => {
+                    lost += lines;
+                    budget.add(lines, cost);
+                }
                 Ok(Msg::Flush(ack)) => {
                     let _ = ack.send(false);
                 }
@@ -516,18 +621,22 @@ pub(super) fn run_worker(shared: Arc<Shared>, rx: Receiver<Msg>) {
                 Ok(Msg::Stop(ack)) => {
                     let _ = ack.send(false);
                 }
-                Ok(Msg::CloseSink(sink)) => {
-                    let _ = panic::catch_unwind(AssertUnwindSafe(|| sink.close()));
+                Ok(Msg::CloseSink(config)) => {
+                    close_removed_sink(&shared, &config);
                 }
                 Err(_) => break,
             }
         }
+        // 队列里这些消息不会再被 writer 处理；预算必须精确归还，
+        // 否则 Logger 句柄仍存活时后续入队会永久看到 Overload.
+        budget.settle();
         shared.drop_after_enqueue(DropReason::WorkerDead, lost);
         // 即使 sink 收尾成功，writer panic 也意味着队列中可能已有记录未写；close 必须
         // 报告失败，不能把不完整关停伪装成成功.
         shared.finished_ok.store(false, Ordering::Release);
         shared.alive.store(false, Ordering::Release);
     }
+    shared.release_process_queue_permit();
     WRITER_ID.with(|flag| flag.set(None));
 }
 
@@ -550,20 +659,27 @@ fn run_worker_inner(shared: Arc<Shared>, rx: &Receiver<Msg>) {
             let _ = drain_and_finish(&shared, rx, true);
             return;
         }
+        // 队列满时未能投递的 CloseSink 配置在这里补做；放在取消息之前，
+        // 保证已经移除的 sink 不会因为控制消息丢失而一直持有文件句柄.
+        close_pending_sinks(&shared);
         let first = match rx.recv() {
             Ok(message) => message,
             Err(_) => break,
         };
         batch.clear();
+        // 本次迭代取走的记录预算；批次写完或 panic 展开时由 Drop 归还.
+        let mut budget = PendingBudget::new(&shared);
         let mut batch_bytes = 0usize;
         let mut control = None;
         match first {
             Msg::Record { record, cost } => {
                 batch_bytes = cost;
+                budget.add(1, cost);
                 batch.push(record);
             }
             Msg::Batch { mut records, cost } => {
                 batch_bytes = cost;
+                budget.add(records.len(), cost);
                 batch.append(&mut records);
                 shared.recycle_batch(records);
             }
@@ -573,6 +689,7 @@ fn run_worker_inner(shared: Arc<Shared>, rx: &Receiver<Msg>) {
             match rx.try_recv() {
                 Ok(Msg::Record { record, cost }) => {
                     batch_bytes = batch_bytes.saturating_add(cost);
+                    budget.add(1, cost);
                     batch.push(record);
                 }
                 Ok(Msg::Batch { mut records, cost }) => {
@@ -582,16 +699,19 @@ fn run_worker_inner(shared: Arc<Shared>, rx: &Receiver<Msg>) {
                         && (batch.len().saturating_add(records.len()) > BATCH_MAX
                             || batch_bytes.saturating_add(cost) > BATCH_BYTES_MAX)
                     {
-                        write_batch(&shared, &batch, batch_bytes, &mut scratch);
+                        write_batch(&shared, &batch, &mut scratch);
                         batch.clear();
+                        budget.settle();
                         batch_bytes = 0;
                     }
                     batch_bytes = batch_bytes.saturating_add(cost);
+                    budget.add(records.len(), cost);
                     batch.append(&mut records);
                     shared.recycle_batch(records);
                     if batch.len() >= BATCH_MAX || batch_bytes >= BATCH_BYTES_MAX {
-                        write_batch(&shared, &batch, batch_bytes, &mut scratch);
+                        write_batch(&shared, &batch, &mut scratch);
                         batch.clear();
+                        budget.settle();
                         batch_bytes = 0;
                     }
                 }
@@ -600,11 +720,13 @@ fn run_worker_inner(shared: Arc<Shared>, rx: &Receiver<Msg>) {
             }
         }
         if !batch.is_empty() {
-            write_batch(&shared, &batch, batch_bytes, &mut scratch);
+            write_batch(&shared, &batch, &mut scratch);
             // 在阻塞等待下一次 `recv` 前释放记录负载；否则空闲 logger 会无限期保留最多一整批
             // 记录及其消息分配.
             batch.clear();
         }
+        // 记录已经写出或已被 sink 拒绝，预算可以归还；控制消息在此之后处理.
+        budget.settle();
         if let Some(control) = control {
             match control {
                 Msg::Flush(ack) => {
@@ -618,8 +740,8 @@ fn run_worker_inner(shared: Arc<Shared>, rx: &Receiver<Msg>) {
                     let _ = ack.send(ok);
                     return;
                 }
-                Msg::CloseSink(sink) => {
-                    let _ = panic::catch_unwind(AssertUnwindSafe(|| sink.close()));
+                Msg::CloseSink(config) => {
+                    close_removed_sink(&shared, &config);
                 }
                 Msg::PreformattedBlock {
                     level,
@@ -627,7 +749,8 @@ fn run_worker_inner(shared: Arc<Shared>, rx: &Receiver<Msg>) {
                     lines,
                     cost,
                 } => {
-                    write_preformatted_block(&shared, level, &block, lines, cost);
+                    let _lease = QueueLease::new(&shared, lines, cost);
+                    write_preformatted_block(&shared, level, &block, lines);
                 }
                 Msg::Record { .. } | Msg::Batch { .. } => unreachable!(),
             }

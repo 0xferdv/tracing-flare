@@ -34,6 +34,16 @@ pub enum FlareLevel {
 }
 
 impl FlareLevel {
+    /// 六个级别按严重程度排列的完整列表，供反向解析遍历.
+    const ALL: [Self; 6] = [
+        Self::Trace,
+        Self::Debug,
+        Self::Info,
+        Self::Warn,
+        Self::Error,
+        Self::Critical,
+    ];
+
     /// 把 tracing 级别映射到 Flare 级别.
     ///
     /// 参数：`level` 是 `tracing::Level`，只有五个合法值.
@@ -110,6 +120,25 @@ impl FlareLevel {
             50 => Some(Self::Critical),
             _ => None,
         }
+    }
+
+    /// 把级别标签解析回 `FlareLevel`.
+    ///
+    /// 参数：`label` 是级别标签；匹配大小写不敏感，忽略前后空白，并接受常见别名 `WARN` 与 `FATAL`.
+    /// 返回值：已知标签返回对应级别，未知标签返回 `None`.
+    /// 设计原因：配置与环境变量只有字符串；规范标签直接复用 [`Self::label`]，避免正反两张表.
+    pub fn from_label(label: &str) -> Option<Self> {
+        let label = label.trim();
+        if label.eq_ignore_ascii_case("WARN") {
+            return Some(Self::Warn);
+        }
+        if label.eq_ignore_ascii_case("FATAL") {
+            return Some(Self::Critical);
+        }
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|level| label.eq_ignore_ascii_case(level.label()))
     }
 }
 
