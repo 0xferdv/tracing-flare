@@ -63,3 +63,5 @@
   审计与压测记录见 `.scratch/production-audit-2/spec.md`.
 - 纯逻辑测试（record/level/rotation/format 共 10 个）通过 Miri；依赖 Win32 时区 API
   或文件系统/FFI 的用例不在 Miri 下运行，原因记录在审计文档.
+- 压缩归档集成测试改为在 close 后按归档出现做 30 秒有界轮询：慢 fsync 机器上
+  close 的 5 秒压缩窗口可能先超时，避免环境相关的假失败.

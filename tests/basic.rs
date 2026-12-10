@@ -529,9 +529,23 @@ fn compression_is_applied_to_rotated_archives() {
     });
     assert!(guard.flush(Some(Duration::from_secs(30))));
     drop(guard);
+    // close 对压缩只做 5 秒有界等待；部分机器（含本仓库开发机）单次 fsync 新生文件
+    // 就要数秒，压缩线程会在窗口超时后继续完成 rename.这里按归档出现做有界轮询，
+    // 既不把慢盘误判成压缩失败，也能抓住“压缩根本没有发生”的回归.
+    let archive = dir.join("gz/gz.log.1.gz");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !archive.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
-        dir.join("gz/gz.log.1.gz").exists(),
-        "rotated archive should be compressed"
+        archive.exists(),
+        "rotated archive should be compressed; directory = {:?}",
+        std::fs::read_dir(dir.join("gz"))
+            .map(|entries| entries
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>())
+            .unwrap_or_default()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
