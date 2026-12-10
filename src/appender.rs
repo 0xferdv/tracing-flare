@@ -186,29 +186,10 @@ impl AppenderLiteGuard {
 ///
 /// 参数：`prefix` 是用户提供的前缀.
 /// 返回值：合法 `Ok(())`，否则配置错误.
-/// 拒绝空、分隔符、NUL、控制字符、`.`/`..`；Windows 额外拒绝 `:`、尾随点/空格.
+/// 复用 service/folder 的组件校验：拒绝空、分隔符、NUL、控制字符、`.`/`..`；
+/// Windows 额外拒绝 `:`、尾随点/空格与保留设备名（如 `CON`/`COM1`），避免写到设备而不是文件.
 fn validate_file_prefix(prefix: &str) -> Result<(), FlareError> {
-    if prefix.is_empty() {
-        return Err(FlareError::Config(
-            "appender-lite file_prefix must not be empty".to_string(),
-        ));
-    }
-    if prefix.contains(['/', '\\', '\0'])
-        || prefix.chars().any(char::is_control)
-        || prefix == "."
-        || prefix == ".."
-    {
-        return Err(FlareError::Config(format!(
-            "appender-lite file_prefix is not a safe file name: {prefix:?}"
-        )));
-    }
-    #[cfg(windows)]
-    if prefix.contains(':') || prefix.ends_with('.') || prefix.ends_with(' ') {
-        return Err(FlareError::Config(format!(
-            "appender-lite file_prefix is not a safe Windows file name: {prefix:?}"
-        )));
-    }
-    Ok(())
+    crate::config::validate_component(prefix, "appender-lite file_prefix")
 }
 
 #[cfg(test)]
@@ -224,5 +205,16 @@ mod tests {
             assert!(validate_file_prefix(prefix).is_err(), "{prefix:?}");
         }
         assert!(validate_file_prefix("my-app").is_ok());
+    }
+
+    /// 验证 Windows 保留设备名与尾随点/空格被拒绝.
+    ///
+    /// 参数：无；断言：`CON`/`nul`/`COM1` 等设备名和尾随点/空格返回配置错误.
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_reserved_prefixes() {
+        for prefix in ["CON", "nul", "COM1", "LPT9", "app.", "app "] {
+            assert!(validate_file_prefix(prefix).is_err(), "{prefix:?}");
+        }
     }
 }

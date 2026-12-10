@@ -99,7 +99,7 @@ const _: () = assert!(std::mem::size_of::<StripedCounter>() == STRIPES * 64);
 /// 运行期的 layer 计数器集合，只由 layer 写、健康检查读.
 #[derive(Default)]
 pub(crate) struct FlareStats {
-    /// 进入 `on_event` 的事件总数（包含后续被过滤/无路由的事件）.
+    /// 进入 `on_event` 的事件总数（包含重入拒绝、后续被过滤/无路由的事件）.
     pub(crate) seen: StripedCounter,
     /// 因 service 级别阈值被过滤的事件数.
     pub(crate) filtered: AtomicU64,
@@ -115,6 +115,10 @@ pub(crate) struct FlareStats {
     pub(crate) reentrant: AtomicU64,
     /// 格式化错误次数；当前格式化器在编译期校验，运行期主要为预留口径.
     pub(crate) format_errors: AtomicU64,
+    /// 因单事件字段上限被丢弃的普通字段总数；控制字段不占该配额.
+    pub(crate) fields_truncated: AtomicU64,
+    /// 动态 service 创建失败次数（配置/路径/资源/发布任一环节）.
+    pub(crate) service_creation_failures: AtomicU64,
 }
 
 /// layer 计数器的只读快照.
@@ -141,6 +145,13 @@ pub struct FlareStatsSnapshot {
     pub reentrant: u64,
     /// 格式化错误次数.
     pub format_errors: u64,
+    /// 因字段上限被丢弃的普通字段总数.
+    pub fields_truncated: u64,
+    /// 动态 service 创建失败次数.
+    ///
+    /// 覆盖配置校验、路径冲突、进程资源预算、writer 启动与发布失败；
+    /// 业务侧可用它区分“没有创建请求”和“创建请求持续失败”.
+    pub service_creation_failures: u64,
 }
 
 impl FlareStats {
@@ -159,6 +170,8 @@ impl FlareStats {
             layer_panics: self.layer_panics.load(Ordering::Relaxed),
             reentrant: self.reentrant.load(Ordering::Relaxed),
             format_errors: self.format_errors.load(Ordering::Relaxed),
+            fields_truncated: self.fields_truncated.load(Ordering::Relaxed),
+            service_creation_failures: self.service_creation_failures.load(Ordering::Relaxed),
         }
     }
 }

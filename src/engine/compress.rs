@@ -32,7 +32,7 @@ use std::io::{BufReader, BufWriter};
 #[cfg(feature = "compression-gzip")]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(feature = "compression-gzip")]
 use flate2::write::GzEncoder;
@@ -60,23 +60,38 @@ const ZSTD_LEVEL: i32 = 3;
 /// 这里再做一层进程级上限；拿不到槽位时保留明文归档（数据不丢），交给后续轮转/keep 清理.
 pub(crate) const MAX_GLOBAL_COMPRESSION_JOBS: usize = 8;
 
-static ACTIVE_COMPRESSION_JOBS: OnceLock<Mutex<usize>> = OnceLock::new();
+static ACTIVE_COMPRESSION_JOBS: AtomicUsize = AtomicUsize::new(0);
+/// 压缩槽 epoch；fork 后递增，使继承槽位惰性失效.
+static COMPRESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// 一个全局压缩槽位；drop 时归还.
 /// 线程启动失败时闭包被 drop，槽位同样会释放.
-pub(crate) struct CompressionSlot;
+pub(crate) struct CompressionSlot {
+    /// 申请时的 epoch；只有与当前 epoch 一致才归还.
+    epoch: u64,
+}
 
 impl Drop for CompressionSlot {
     /// 归还槽位.
     ///
     /// 参数：`self`；返回值：无.
-    /// 使用 saturating_sub，防御重复归还/计数异常.
+    /// CAS 循环防止重复归还把计数减到下溢；只有 epoch 一致才归还，避免 fork 后破坏子进程预算.
     fn drop(&mut self) {
-        let slots = ACTIVE_COMPRESSION_JOBS.get_or_init(|| Mutex::new(0));
-        let mut active = slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *active = active.saturating_sub(1);
+        if self.epoch != COMPRESSION_EPOCH.load(Ordering::Acquire) {
+            return;
+        }
+        loop {
+            let current = ACTIVE_COMPRESSION_JOBS.load(Ordering::Acquire);
+            if current == 0 {
+                return;
+            }
+            if ACTIVE_COMPRESSION_JOBS
+                .compare_exchange_weak(current, current - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -85,15 +100,28 @@ impl Drop for CompressionSlot {
 /// 参数：无；返回值：`Some(slot)` 表示成功，`None` 表示达到进程上限.
 /// 调用方在 `None` 时保留明文归档，不阻塞 writer.
 pub(crate) fn try_acquire_compression_slot() -> Option<CompressionSlot> {
-    let slots = ACTIVE_COMPRESSION_JOBS.get_or_init(|| Mutex::new(0));
-    let mut active = slots
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *active >= MAX_GLOBAL_COMPRESSION_JOBS {
-        return None;
+    let epoch = COMPRESSION_EPOCH.load(Ordering::Acquire);
+    loop {
+        let current = ACTIVE_COMPRESSION_JOBS.load(Ordering::Acquire);
+        if current >= MAX_GLOBAL_COMPRESSION_JOBS {
+            return None;
+        }
+        if ACTIVE_COMPRESSION_JOBS
+            .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(CompressionSlot { epoch });
+        }
     }
-    *active += 1;
-    Some(CompressionSlot)
+}
+
+/// fork 子进程重置压缩槽计数.
+///
+/// 参数：无；返回值：无.
+/// 子进程没有继承的压缩线程；递增 epoch 使继承槽位的 Drop 不再减计数，避免下溢.
+pub(crate) fn reset_after_fork() {
+    COMPRESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    ACTIVE_COMPRESSION_JOBS.store(0, Ordering::Release);
 }
 
 /// 支持的归档压缩算法.
@@ -349,11 +377,34 @@ fn create_private(path: &Path) -> io::Result<File> {
     }
     #[cfg(not(unix))]
     {
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
+        // 临时文件名可预测（`<archive>.tmp`）；Windows 上必须打开链接本身并拒绝 reparse
+        // point，否则攻击者可预置符号链接，让截断写入落到任意目标文件.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            let metadata = file.metadata()?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "compression temp path is not a regular file",
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+        }
     }
 }
 
@@ -524,6 +575,43 @@ mod tests {
             "existing archive must be preserved on failure"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows, feature = "compression-gzip"))]
+mod windows_tests {
+    use super::*;
+
+    /// 验证预置符号链接的压缩临时文件不会被跟随或截断.
+    ///
+    /// 参数：无；断言：`create_private` 返回错误，链接目标内容不变.
+    /// 无创建符号链接权限（未开启开发者模式）时跳过；与实例锁测试使用同一策略.
+    #[test]
+    fn compression_temporary_path_rejects_symlink() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "flare-compress-link-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("app.log.1");
+        let target = with_extension(&archive, Compression::Gzip);
+        let temporary = temporary_path(&target);
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"do not truncate").unwrap();
+        if std::os::windows::fs::symlink_file(&outside, &temporary).is_err() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let result = create_private(&temporary);
+        assert!(result.is_err(), "symlinked temp path must be rejected");
+        assert_eq!(fs::read(&outside).unwrap(), b"do not truncate");
+        let _ = fs::remove_file(&temporary);
         let _ = fs::remove_dir_all(&dir);
     }
 }

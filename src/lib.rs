@@ -47,6 +47,7 @@ pub mod level;
 mod lock;
 mod logger;
 mod macros;
+mod resource;
 mod router;
 pub mod stats;
 
@@ -60,7 +61,8 @@ pub use crate::engine::record::{
 /// 引擎层公开类型：关停报告、快照、sink 健康/统计.
 pub use crate::engine::runtime::{
     CloseReport, Logger as FlareLogger, LoggerSnapshot as FlareSnapshot,
-    RecordBatch as FlareRecordBatch, SinkHealth as FlareSinkHealth, SinkStat as FlareSinkStat,
+    RecordBatch as FlareRecordBatch, SinkError, SinkErrorObservation,
+    SinkHealth as FlareSinkHealth, SinkStat as FlareSinkStat, MAX_BLOCK_WAIT,
     MAX_PREFORMATTED_BLOCK_BYTES, MAX_SHARDS,
 };
 /// 配置构建器与轮转/压缩/限流类型.
@@ -85,6 +87,8 @@ pub use layer::FlareLayer;
 pub use level::FlareLevel;
 /// 动态名称门面（同步/异步方法）.
 pub use logger::Logger;
+/// 进程级 writer/fd 资源预算快照（`FlareHealth::resources`）.
+pub use resource::ProcessResources;
 /// layer 级计数器快照.
 pub use stats::FlareStatsSnapshot;
 

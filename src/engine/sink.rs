@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+
 use crate::engine::compress::{
     try_acquire_compression_slot, Compression, MAX_GLOBAL_COMPRESSION_JOBS,
 };
@@ -31,11 +33,16 @@ const LINE_BREAK: &str = "\r\n";
 #[cfg(not(windows))]
 const LINE_BREAK: &str = "\n";
 
-/// 单个文件 sink 允许同时运行的后台压缩任务数.
+/// 每个文件 sink 允许同时运行的后台压缩任务数.
 ///
 /// gzip 任务内部还会使用 rayon，zstd 任务会开 2–4 个 worker.
 /// 若不设上限，短轮转间隔会让线程数随归档数增长；达到上限时保留未压缩归档，数据不丢.
 const MAX_COMPRESSION_JOBS: usize = 2;
+/// close 等待未完成压缩的上限.
+///
+/// 归档已在轮转时发布，压缩只是派生文件；关停不能被一个大归档无限拖住.超时后保留源归档并
+/// 记录 warning，进程退出会关闭仍存活的线程.
+const COMPRESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 告警队列上限.
 /// 坏磁盘/权限错误可能每次轮转都失败，不能无限增长.
 const MAX_WARNINGS: usize = 64;
@@ -66,6 +73,8 @@ struct FileSinkHealth {
     warnings: AtomicU64,
     /// 当前后台压缩任务数.
     compression_jobs: AtomicUsize,
+    /// 是否处于轮转退避/阻塞状态.
+    rotation_degraded: AtomicBool,
 }
 
 impl FileSinkHealth {
@@ -76,6 +85,7 @@ impl FileSinkHealth {
             rollover_errors: self.rollover_errors.load(Ordering::Relaxed),
             warnings: self.warnings.load(Ordering::Relaxed),
             compression_jobs: self.compression_jobs.load(Ordering::Relaxed),
+            rotation_degraded: self.rotation_degraded.load(Ordering::Relaxed),
         }
     }
 }
@@ -112,10 +122,16 @@ pub struct FileSinkInner {
     follow_symlinks: bool,
     /// 归档压缩算法；`None` 表示轮转后保留明文归档.
     compression: Option<Compression>,
-    /// 后台压缩任务.
-    /// 时间轮转可能同时有多个；大小轮转在移动归档名前会 join 它们.
-    compression_jobs: Vec<std::thread::JoinHandle<(PathBuf, io::Result<PathBuf>)>>,
-    /// 与 `compression_jobs` 下标一一对应的源归档路径.
+    /// 后台压缩完成通道的发送端；每个任务 clone 一份.
+    ///
+    /// 线程完成后发送 `(源归档, 结果)`，不再保留线程句柄；writer 在批次边界非阻塞 drain，
+    /// 关停时做有界等待.线程异常/panic 也统一发送失败结果，避免任务计数永久悬挂.
+    compression_done_tx: Sender<(PathBuf, io::Result<PathBuf>)>,
+    /// 压缩完成通道的接收端；只由持有 `inner` 锁的线程读取.
+    compression_done_rx: Receiver<(PathBuf, io::Result<PathBuf>)>,
+    /// 仍在运行的压缩任务数；与完成通道一一对应.
+    compression_jobs: usize,
+    /// 与 `compression_jobs` 对应的源归档路径.
     /// 用于在清理 stale 归档时跳过仍在压缩的文件，避免在 Windows 上删除打开中的文件，或让压缩线程最
     /// 后 rename 失败.
     compression_sources: Vec<PathBuf>,
@@ -136,6 +152,11 @@ pub struct FileSinkInner {
     /// 轮转退避截止时间：失败后在这之前不再尝试轮转，避免每条记录都重复一次失败的 rename（Windows上
     /// rename 可能被 AV 锁定数分钟）.
     rotation_retry_at: Option<Instant>,
+    /// 上一次轮转被阻塞的 `(源, 目标)`.
+    ///
+    /// 目标仍被目录/符号链接/其他进程占用时，下一次重试必须先检查它，不能先去移动后续归档：
+    /// 否则每次失败重试都会把整条归档序列再上移一格，制造编号空洞.
+    rotation_blocked: Option<(PathBuf, PathBuf)>,
     /// 最近告警，最多 `MAX_WARNINGS` 条.
     warnings: Vec<String>,
     /// 超过告警上限后被省略的条数.
@@ -186,6 +207,7 @@ impl FileSinkInner {
             );
         }
         validate_rotation(rotation.as_ref())?;
+        let (compression_done_tx, compression_done_rx) = bounded(MAX_COMPRESSION_JOBS);
         Ok(Self {
             path,
             rotation,
@@ -198,7 +220,9 @@ impl FileSinkInner {
             buffer_size,
             follow_symlinks,
             compression,
-            compression_jobs: Vec::new(),
+            compression_done_tx,
+            compression_done_rx,
+            compression_jobs: 0,
             compression_sources: Vec::new(),
             health: Arc::new(FileSinkHealth::default()),
             writer: None,
@@ -207,6 +231,7 @@ impl FileSinkInner {
             rollover_count: 0,
             rollover_errors: 0,
             rotation_retry_at: None,
+            rotation_blocked: None,
             warnings: Vec::new(),
             warnings_dropped: 0,
             last_temp_cleanup: None,
@@ -323,7 +348,8 @@ impl FileSinkInner {
             return Err(io::Error::other("file sink was discarded after fork"));
         }
         // 顺手回收已结束的压缩任务，不阻塞 writer；压缩失败/成功通过 warnings 上报.
-        self.collect_compression(false);
+        // 写路径只做非阻塞回收；归档压缩仍在进行时不能阻塞当前记录写入.
+        self.drain_compression();
         self.open()?;
         let flush = self.flush_each;
 
@@ -543,12 +569,36 @@ impl FileSinkInner {
                 options.custom_flags(libc::O_NOFOLLOW);
             }
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            if !self.follow_symlinks {
+                // 不跟随 reparse point（符号链接/目录联接）：打开的是链接本身，后续写入会失败，
+                // 阻止攻击者用预置链接把日志流重定向到任意文件.
+                options.custom_flags(
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+                );
+            }
+        }
         let file = options.open(&self.path)?;
+        #[cfg(windows)]
+        {
+            // `FILE_FLAG_OPEN_REPARSE_POINT` 打开的是链接对象本身；这里显式拒绝非常规文件，
+            // 不依赖“后续写入失败”来兜底，避免把目录联接误当成日志文件并产生重复写错误.
+            let metadata = file.metadata()?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "log path is not a regular file",
+                ));
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            // 尽力而为：日志可能含客户数据，默认 0666&umask 在多用户主机上常常全局可读.
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+            // 用已打开句柄而不是路径 chmod：路径在 open 与 chmod 之间可能被替换，
+            // 句柄操作不会作用到别的文件.尽力而为：日志可能含客户数据.
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         }
         self.writer = Some(BufWriter::with_capacity(self.buffer_size.max(1024), file));
         Ok(())
@@ -557,50 +607,51 @@ impl FileSinkInner {
     /// 刷新屏障.
     ///
     /// 参数：无；返回值：IO 结果.
-    /// 先等待压缩结束，再 flush 文件缓冲；`sync_on_flush` 时再 fsync.
-    /// 写路径不会走到 fsync.
+    /// flush 只保证当前文件缓冲落盘（`sync_on_flush` 时再 fsync），不等待归档压缩：压缩是轮转
+    /// 派生文件的后续工作，让每个批次等待大归档会把 writer 停住.需要等待压缩完成时使用 close.
     pub fn flush(&mut self) -> std::io::Result<()> {
         if self.forked.load(Ordering::Acquire) {
             self.discard_after_fork();
             return Ok(());
         }
-        // `flush()` 是用户和测试依赖的屏障：归档压缩仍在写/rename 时不能返回.写路径本身不阻塞.
-        self.collect_compression(true);
+        self.drain_compression();
         self.flush_writer()?;
         self.sync_writer()
     }
 
-    /// 关闭文件并等待所有归档压缩线程结束.
+    /// 关闭文件，并对未完成压缩做有界等待.
     ///
-    /// 压缩线程持有归档临时文件，进程退出前必须 join，否则可能留下半成品 `.tmp`.
-    /// 与旧版不同，这里返回最终 flush 的错误：否则磁盘满时“关停成功”会掩盖数据丢失.
-    /// 关闭文件、等待压缩并返回 flush 错误.
-    ///
-    /// 参数：无；返回值：最终 flush/close 的 IO 结果.
-    /// 失败不静默：关停成功不能掩盖数据丢失.
+    /// 参数：无；返回值：最终 flush/close 的 IO 结果；压缩超时返回 `TimedOut`.
+    /// 压缩线程不再被 join：完成结果通过通道回收，关停最多等待
+    /// [`COMPRESSION_CLOSE_TIMEOUT`].超时后源归档保留，进程退出会终止仍存活的线程.
     pub fn close_checked(&mut self) -> io::Result<()> {
         if self.forked.load(Ordering::Acquire) {
             self.discard_after_fork();
             return Ok(());
         }
         let flushed = self.close_stream();
-        // 关停不能留下压缩线程：它们持有归档临时文件，不 join 可能留下半成品.
-        self.collect_compression(true);
-        flushed
+        let compressed = self.wait_compression(COMPRESSION_CLOSE_TIMEOUT);
+        match (flushed, compressed) {
+            (Err(error), _) => Err(error),
+            (Ok(()), false) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "archive compression did not finish before close deadline",
+            )),
+            (Ok(()), true) => Ok(()),
+        }
     }
 
     /// 外部轮转后重开活动文件.
     ///
     /// 参数：无；返回值：IO 结果.
-    /// 先 flush/关闭当前句柄，等待压缩，再重新打开配置路径；任一步失败都返回错误，下一次写入仍会重
-    /// 试 open.
+    /// 只关闭/重开当前文件并非阻塞回收压缩结果；不等归档压缩，避免外部 logrotate 触发长停顿.
     pub fn reopen(&mut self) -> io::Result<()> {
         if self.forked.load(Ordering::Acquire) {
             self.discard_after_fork();
             return Ok(());
         }
         let flushed = self.close_stream();
-        self.collect_compression(true);
+        self.drain_compression();
         let opened = self.open();
         flushed.and(opened)
     }
@@ -629,39 +680,6 @@ impl FileSinkInner {
         result
     }
 
-    /// 回收后台压缩任务.
-    ///
-    /// `blocking=false` 用于写路径：只 join 已经结束的任务，不能因为某个大归档还在压缩就阻塞
-    /// writer.`blocking=true` 用于 flush/close/大小轮转前，必须等全部任务结束.
-    /// 回收后台压缩任务.
-    ///
-    /// 参数：`blocking` 为 true 时 join 全部任务（flush/close/大小轮转前）；false 时只回收已结束任
-    /// 务，避免写路径被大归档压缩阻塞.
-    fn collect_compression(&mut self, blocking: bool) {
-        if blocking {
-            let jobs = std::mem::take(&mut self.compression_jobs);
-            self.compression_sources.clear();
-            self.health.compression_jobs.store(0, Ordering::Relaxed);
-            for handle in jobs {
-                self.reap_compression(handle);
-            }
-            return;
-        }
-        let mut index = 0;
-        while index < self.compression_jobs.len() {
-            if self.compression_jobs[index].is_finished() {
-                let handle = self.compression_jobs.swap_remove(index);
-                self.compression_sources.swap_remove(index);
-                self.reap_compression(handle);
-            } else {
-                index += 1;
-            }
-        }
-        self.health
-            .compression_jobs
-            .store(self.compression_jobs.len(), Ordering::Relaxed);
-    }
-
     /// 记录一条有界告警.
     ///
     /// 参数：`message` 是告警文本；返回值：无.
@@ -675,39 +693,97 @@ impl FileSinkInner {
         }
     }
 
-    /// join 一个压缩任务并记录失败.
+    /// 非阻塞回收已完成的压缩任务.
     ///
-    /// 参数：`handle` 是压缩线程句柄；返回值：无.
-    /// 成功/失败都只记 warning；线程 panic 也保留源归档.
-    fn reap_compression(
-        &mut self,
-        handle: std::thread::JoinHandle<(PathBuf, io::Result<PathBuf>)>,
-    ) {
-        match handle.join() {
-            Ok((_, Ok(_))) => {}
-            Ok((archive, Err(error))) => self.warn(format!(
+    /// 参数：无；返回值：无.
+    /// 只处理已经通过完成通道到达的结果；写路径调用它，绝不因为大归档仍在压缩而阻塞 writer.
+    fn drain_compression(&mut self) {
+        while let Ok((archive, result)) = self.compression_done_rx.try_recv() {
+            self.finish_compression(archive, result);
+        }
+    }
+
+    /// 应用一个压缩完成结果.
+    ///
+    /// 参数：`archive` 是源归档；`result` 是压缩结果.返回值：无.
+    /// 成功/失败都只更新任务计数与告警；源归档在失败时保留.
+    fn finish_compression(&mut self, archive: PathBuf, result: io::Result<PathBuf>) {
+        self.compression_jobs = self.compression_jobs.saturating_sub(1);
+        self.compression_sources.retain(|source| source != &archive);
+        if let Err(error) = result {
+            self.warn(format!(
                 "archive compression failed (keeping original): {} - {error}",
                 archive.display()
-            )),
-            Err(_) => self.warn("archive compression thread panicked (keeping original; retried before next rotation)".to_string()),
+            ));
         }
+        self.health
+            .compression_jobs
+            .store(self.compression_jobs, Ordering::Relaxed);
+    }
+
+    /// 有界等待所有压缩任务完成.
+    ///
+    /// 参数：`timeout` 是等待上限.
+    /// 返回值：全部完成（或没有任务）为 true；超时为 false，源归档保留.
+    /// 用于 close：压缩只是派生文件，关停不能被大归档无限拖住；超时后记录 warning 并继续收尾.
+    fn wait_compression(&mut self, timeout: Duration) -> bool {
+        let started = Instant::now();
+        let deadline = started.checked_add(timeout).unwrap_or(started);
+        loop {
+            self.drain_compression();
+            if self.compression_jobs == 0 {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.warn(format!(
+                    "compression still running after close deadline ({} job(s)); keeping uncompressed archives",
+                    self.compression_jobs
+                ));
+                return false;
+            }
+            match self
+                .compression_done_rx
+                .recv_timeout(remaining.min(Duration::from_millis(10)))
+            {
+                Ok((archive, result)) => self.finish_compression(archive, result),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    // 发送端存放在 `FileSinkInner` 内，正常不会断开；防御性清零避免永久等待.
+                    self.compression_jobs = 0;
+                    self.compression_sources.clear();
+                    self.health.compression_jobs.store(0, Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+    }
+
+    /// 判断本轮移位步骤是否与在途压缩冲突.
+    ///
+    /// 参数：`steps` 是 `(源, 目标)` 归档移位步骤.
+    /// 返回值：任一在途压缩的源归档参与本次移位时为 true.
+    /// 冲突时本轮跳过轮转：继续写当前文件，让压缩线程完成后再移位，避免它与归档改名竞争.
+    fn compression_overlaps(&self, steps: &[(PathBuf, PathBuf)]) -> bool {
+        self.compression_sources.iter().any(|source| {
+            steps
+                .iter()
+                .any(|(step_source, step_target)| source == step_source || source == step_target)
+        })
     }
 
     /// 把本次轮转产生的归档交给后台线程压缩.
     ///
-    /// 时间轮转的归档名带新时间戳，可以同时压缩多个；大小轮转在移动 `.1/.2` 前会
-    /// `collect_compression(true)`，避免压缩线程把 `.1` 改名成 `.1.gz` 与归档移位竞争.
-    /// 把本次轮转归档交给后台线程压缩.
-    ///
     /// 参数：`archive` 是明文归档路径；返回值：无.
     /// 受 per-sink 与全局并发上限约束；线程创建失败时保留明文归档，不在 writer 内同步压缩.
+    /// 完成结果通过有界通道回传，writer 不保存线程句柄，也不 join.
     fn start_compression(&mut self, archive: PathBuf) {
         let codec = match self.compression {
             Some(codec) => codec,
             None => return,
         };
-        self.collect_compression(false);
-        if self.compression_jobs.len() >= MAX_COMPRESSION_JOBS {
+        self.drain_compression();
+        if self.compression_jobs >= MAX_COMPRESSION_JOBS {
             // 每个压缩线程还可能使用 rayon/zstd 的内部线程；轮转速度超过压缩速度时
             // 不能无限加线程.保留明文归档不丢数据，交给 keep 清理策略自然淘汰.
             self.warn(format!(
@@ -716,8 +792,6 @@ impl FileSinkInner {
             ));
             return;
         }
-        let thread_path = archive.clone();
-        let result_path = archive.clone();
         let Some(slot) = try_acquire_compression_slot() else {
             self.warn(format!(
                 "global compression jobs limit reached ({MAX_GLOBAL_COMPRESSION_JOBS}); keeping uncompressed archive: {}",
@@ -725,30 +799,39 @@ impl FileSinkInner {
             ));
             return;
         };
+        let thread_path = archive.clone();
+        let result_path = archive.clone();
+        let done = self.compression_done_tx.clone();
+        // 先记账再 spawn：线程可能立即完成并发送结果，计数必须先于完成消息.
+        self.compression_jobs = self.compression_jobs.saturating_add(1);
+        self.compression_sources.push(archive.clone());
+        self.health
+            .compression_jobs
+            .store(self.compression_jobs, Ordering::Relaxed);
         let spawned = std::thread::Builder::new()
             .name("flare-log-compress".to_string())
             .stack_size(512 * 1024)
             .spawn(move || {
                 let _slot = slot;
-                let result = codec.compress_file(&thread_path);
-                (result_path, result)
+                // 线程 panic 也必须回传结果，否则任务计数会永久占用并发上限.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    codec.compress_file(&thread_path)
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("compression thread panicked")));
+                // 接收端只随 sink 一起 drop；发送失败说明已无人等待，忽略.
+                let _ = done.send((result_path, result));
             });
-        match spawned {
-            Ok(handle) => {
-                self.compression_jobs.push(handle);
-                self.compression_sources.push(archive);
-                self.health
-                    .compression_jobs
-                    .store(self.compression_jobs.len(), Ordering::Relaxed);
-            }
-            Err(error) => {
-                // 线程创建失败时不在 writer 线程里同步压缩：大归档会把 writer 阻塞数秒，
-                // 队列迅速打满并开始丢弃.保留明文归档，至少数据完整.
-                self.warn(format!(
-                    "failed to start compression thread (keeping uncompressed archive): {} - {error}",
-                    archive.display()
-                ));
-            }
+        if let Err(error) = spawned {
+            // 线程创建失败：回滚记账，保留明文归档，不在 writer 线程里同步压缩.
+            self.compression_jobs = self.compression_jobs.saturating_sub(1);
+            self.compression_sources.pop();
+            self.health
+                .compression_jobs
+                .store(self.compression_jobs, Ordering::Relaxed);
+            self.warn(format!(
+                "failed to start compression thread (keeping uncompressed archive): {} - {error}",
+                archive.display()
+            ));
         }
     }
 
@@ -775,82 +858,110 @@ impl FileSinkInner {
             Some(rotation) => rotation.shifts_archives(),
             None => return Ok(()),
         };
-        // 大小轮转要移动已有归档，在途压缩必须在 archive_steps 扫描目录前结束；否则计划
-        // 按明文 `.1` 构造，而压缩线程稍后把它改名成 `.1.gz`，移位会漏掉它，归档序列
-        // 少一代.时间轮转写新的时间戳名，不需要等待.
-        if shifts {
-            self.collect_compression(true);
+        // 上一次被占用的目标仍未释放时，先不要重新规划移位：否则每次重试都会把后续归档
+        // 再上移一格，制造编号空洞和额外的 rename 失败.
+        if let Some((source, target)) = self.rotation_blocked.clone() {
+            if fs::symlink_metadata(&target).is_ok() && fs::symlink_metadata(&source).is_ok() {
+                self.backoff_rotation();
+                self.warn(format!(
+                    "rotation still blocked by existing target; continuing to current file: {} -> {}",
+                    source.display(),
+                    target.display()
+                ));
+                return Ok(());
+            }
+            self.rotation_blocked = None;
         }
+        // 大小轮转要移动已有归档；压缩线程会把 `.1` 改名成 `.1.gz`.若在途压缩覆盖本轮
+        // 任何移位步骤，本轮跳过并退避，等压缩完成后再移位.不再 join 压缩线程，避免大归档停写.
         let steps = match self.rotation.as_ref() {
             Some(rotation) => rotation.archive_steps(&self.path),
             None => return Ok(()),
         };
+        if shifts && self.compression_overlaps(&steps) {
+            self.backoff_rotation();
+            self.warn(format!(
+                "rotation skipped: in-flight archive compression overlaps the next shift ({} job(s))",
+                self.compression_jobs
+            ));
+            return Ok(());
+        }
         // 先整体预检，再执行 rename：否则多步移动中途遇到“目标已存在”会留下编号空洞，
         // 下一次轮转还可能把已经移动过的归档再移一次.预检必须按执行顺序模拟：
         // `.1 -> .2` 的 `.2` 可能正是前一步 `.2 -> .3` 的来源，不能在“当前磁盘”
         // 上直接判冲突.
-        let mut occupied: std::collections::HashSet<PathBuf> = steps
-            .iter()
-            .filter(|(source, _)| source.exists())
-            .map(|(source, _)| source.clone())
-            .collect();
+        // 目标也要参与模拟：目录、符号链接或其他进程的占用不会出现在 `archives()` 里，
+        // 只看源会漏掉“目录占住 .1”这类阻塞，直到 rename 才失败.
+        let mut occupied: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for (source, target) in steps.iter() {
+            if fs::symlink_metadata(source).is_ok() {
+                occupied.insert(source.clone());
+            }
+            if fs::symlink_metadata(target).is_ok() {
+                occupied.insert(target.clone());
+            }
+        }
         let mut conflict = None;
         for (source, target) in steps.iter() {
             if !occupied.contains(source) {
                 continue;
             }
             if occupied.contains(target) {
-                conflict = Some(target.clone());
+                conflict = Some((source.clone(), target.clone()));
                 break;
             }
             occupied.remove(source);
             occupied.insert(target.clone());
         }
-        if let Some(target) = conflict {
-            self.backoff_rotation();
-            self.warn(format!(
+        if let Some((source, target)) = conflict {
+            self.rotation_blocked = Some((source, target.clone()));
+            return self.abort_rotation(format!(
                 "rotation target already exists; skipping rotation (continuing to current file): {}",
                 target.display()
             ));
-            return Ok(());
         }
 
         // 先关闭（flush）当前文件；失败说明缓冲里的数据没有可靠落盘，此时 rename 会把
         // “半写”的文件变成归档.当前批按写失败上报，但 sink 本身保持可用.
         if let Err(error) = self.close_stream() {
-            self.backoff_rotation();
-            self.warn(format!(
+            let warning = format!(
                 "rotation pre-flush failed (current batch counted as write failure; continuing to current file): {} - {error}",
                 self.path.display()
-            ));
-            self.open()?;
+            );
+            self.backoff_rotation();
+            self.warn(warning);
+            if let Err(reopen_error) = self.open() {
+                self.warn(format!(
+                    "failed to reopen log file after rotation pre-flush failure: {} - {reopen_error}",
+                    self.path.display()
+                ));
+                return Err(reopen_error);
+            }
             return Err(error);
         }
 
-        // 绝不覆盖已有归档：Unix 的 rename 会原子替换目标，时间戳撞名（时钟回拨/重启/
-        // 多进程）会静默删掉旧归档；Windows 则 rename 失败.两种都改成“跳过本次轮转”.
+        // 发布必须由内核保证不覆盖：先 exists 再 rename 在 Unix 上仍存在 TOCTOU 竞争窗口.
+        // 多步大小轮转不是事务；若竞争或系统调用在中途失败，已经完成的移位保留，不回滚，
+        // 因为回滚同样可能覆盖其他进程刚发布的名字.当前文件继续写，后续轮转可重新规划.
         for (source, target) in steps.iter() {
-            if !source.exists() {
-                continue;
-            }
-            if target.exists() {
-                self.backoff_rotation();
-                self.warn(format!(
-                    "rotation target already exists; skipping rotation (continuing to current file): {}",
-                    target.display()
-                ));
-                self.open()?;
-                return Ok(());
-            }
-            if let Err(error) = fs::rename(source, target) {
-                self.backoff_rotation();
-                self.warn(format!(
-                    "rotation rename failed; skipping rotation (continuing to current file): {} -> {} - {error}",
+            if let Err(error) = publish_archive(source, target) {
+                if error.kind() == io::ErrorKind::NotFound {
+                    // 其他进程可能已消费该来源；没有来源可发布，不把它算作轮转失败.
+                    continue;
+                }
+                let reason = if error.kind() == io::ErrorKind::AlreadyExists {
+                    // 记录被占用的步骤，下次重试先检查它，避免继续上移其他归档.
+                    self.rotation_blocked = Some((source.clone(), target.clone()));
+                    "rotation target already exists"
+                } else {
+                    "rotation archive publish failed"
+                };
+                let warning = format!(
+                    "{reason}; skipping rotation (continuing to current file; completed shifts are retained): {} -> {} - {error}",
                     source.display(),
                     target.display()
-                ));
-                self.open()?;
-                return Ok(());
+                );
+                return self.abort_rotation(warning);
             }
         }
 
@@ -891,8 +1002,34 @@ impl FileSinkInner {
             }
         }
         self.rotation_retry_at = None;
+        self.rotation_blocked = None;
+        self.health
+            .rotation_degraded
+            .store(false, Ordering::Relaxed);
         if let Err(error) = self.open() {
             self.backoff_rotation();
+            self.warn(format!(
+                "failed to reopen log file after successful archive publish: {} - {error}",
+                self.path.display()
+            ));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// 终止一次轮转并恢复当前文件写入.
+    ///
+    /// 参数：`warning` 是已确定原因的中文告警文本；返回值：重开成功为 `Ok`，否则为重开错误.
+    /// 发布失败只跳过本次轮转，不能让调用方把正常的后续日志写入当成失败.
+    /// 若重开也失败则返回错误，并由调用方计入 write_error；两条告警分别保留失败原因.
+    fn abort_rotation(&mut self, warning: String) -> io::Result<()> {
+        self.backoff_rotation();
+        self.warn(warning);
+        if let Err(error) = self.open() {
+            self.warn(format!(
+                "failed to reopen log file after skipped rotation: {} - {error}",
+                self.path.display()
+            ));
             return Err(error);
         }
         Ok(())
@@ -908,6 +1045,7 @@ impl FileSinkInner {
         self.health
             .rollover_errors
             .store(self.rollover_errors, Ordering::Relaxed);
+        self.health.rotation_degraded.store(true, Ordering::Relaxed);
         self.rotation_retry_at = Some(Instant::now() + ROTATION_RETRY_INTERVAL);
     }
 
@@ -943,7 +1081,16 @@ impl FileSinkInner {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if !name.starts_with(&prefix) || !name.ends_with(".tmp") || !path.is_file() {
+            // 只认本 sink 的压缩临时名：`<base>.<数字序号或时间戳>[.压缩后缀].tmp`.
+            // 只看 `<base>.` 前缀会误删同目录里 `app.log.notes.tmp` 这类用户文件，
+            // 或另一个以本文件名为前缀的 service 的临时文件.
+            let Some(suffix) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(stem) = suffix.strip_suffix(".tmp") else {
+                continue;
+            };
+            if !stem.starts_with(|character: char| character.is_ascii_digit()) || !path.is_file() {
                 continue;
             }
             let stale = fs::metadata(&path)
@@ -974,7 +1121,7 @@ impl FileSinkInner {
     pub fn discard_after_fork(&mut self) {
         self.forked.store(true, Ordering::Release);
         // fork 子进程里压缩线程不存在；直接丢弃 JoinHandle，不能 join 一个永远不会结束的线程.
-        self.compression_jobs.clear();
+        self.compression_jobs = 0;
         self.compression_sources.clear();
         self.health.compression_jobs.store(0, Ordering::Relaxed);
         use std::os::unix::io::AsRawFd;
@@ -1013,7 +1160,7 @@ impl FileSinkInner {
     pub fn discard_after_fork(&mut self) {
         self.forked.store(true, Ordering::Release);
         // Windows 没有 fork，正常不会走到这里；仍保持字段状态一致.
-        self.compression_jobs.clear();
+        self.compression_jobs = 0;
         self.compression_sources.clear();
         self.health.compression_jobs.store(0, Ordering::Relaxed);
     }
@@ -1028,7 +1175,7 @@ impl Drop for FileSinkInner {
         if self.forked.load(Ordering::Acquire) {
             // fork 子进程绝不能 flush 继承的缓冲.丢弃 JoinHandle 是安全的（子进程里这些线程
             // 不存在），且不能阻塞.
-            self.compression_jobs.clear();
+            self.compression_jobs = 0;
             self.compression_sources.clear();
             self.health.compression_jobs.store(0, Ordering::Relaxed);
             if let Some(writer) = self.writer.take() {
@@ -1044,6 +1191,114 @@ fn now_secs() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// 原子发布归档且绝不覆盖已有目标.
+///
+/// 参数：`source` 是当前文件或待移位归档；`target` 是同目录下的发布名.
+/// 返回值：成功为 `Ok`，目标已存在为 [`io::ErrorKind::AlreadyExists`]，其他失败保留系统错误.
+/// Linux 优先使用 `renameat2(RENAME_NOREPLACE)`；旧内核/文件系统返回 `ENOSYS`、`EINVAL` 或
+/// `EOPNOTSUPP` 时退回 `hard_link` + `unlink`.其他 Unix（包括 macOS）没有可移植的 no-replace rename，
+/// 直接使用同目录硬链接方案.
+/// fallback 先建立不可覆盖的目标链接，再删除源名；若第二步失败，两个名字都保留并返回错误，绝不通过
+/// 覆盖目标来“修复”. Windows 使用不带 `MOVEFILE_REPLACE_EXISTING` 的 `MoveFileExW`，目标存在即失败.
+fn publish_archive(source: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let source_c = CString::new(source.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "archive source path contains NUL",
+            )
+        })?;
+        let target_c = CString::new(target.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "archive target path contains NUL",
+            )
+        })?;
+        // SAFETY: CString 保证路径指针在调用期间有效且以 NUL 结尾；syscall 只读取路径，不保留
+        // 指针.AT_FDCWD 让两个路径按进程目录解析，RENAME_NOREPLACE 禁止替换目标.
+        // 经 syscall 而不是直接链接 libc::renameat2，避免二进制在 glibc 2.28 之前无法加载；
+        // 旧内核会返回 ENOSYS，由调用方选择硬链接 fallback.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                source_c.as_ptr(),
+                libc::AT_FDCWD,
+                target_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EEXIST) => return Err(error),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => {
+                return publish_archive_hard_link(source, target);
+            }
+            _ => return Err(error),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        publish_archive_hard_link(source, target)
+    }
+    #[cfg(windows)]
+    {
+        publish_archive_windows(source, target)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        publish_archive_hard_link(source, target)
+    }
+}
+
+/// Windows no-replace 发布.
+///
+/// 参数：`source` 是待移位文件；`target` 是尚不存在的目标.
+/// 返回值：成功 `Ok`；目标已存在返回系统 `AlreadyExists` 错误.
+/// 使用 `MoveFileExW` 且不传 `MOVEFILE_REPLACE_EXISTING`，因此不会覆盖已有归档.
+#[cfg(windows)]
+fn publish_archive_windows(source: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    /// 把路径编码为 NUL 结尾的 UTF-16.
+    ///
+    /// 参数：`path` 是任意 Windows 路径；返回值：宽字符缓冲.
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    let source = wide(source);
+    let target = wide(target);
+    // SAFETY: 两个缓冲均以 NUL 结尾且在调用期间存活；系统只读取路径，不保留指针.
+    // flags=0 表示不替换已有目标，目标存在时 MoveFileExW 返回失败.
+    let result = unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// 用同目录硬链接实现 no-replace 发布，然后删除源名.
+///
+/// 参数：`source` 是已存在文件；`target` 是同目录下尚不存在的名字.
+/// 返回值：成功为 `Ok`；`EEXIST` 归类为 `AlreadyExists`；链接或删除失败保留原始 IO 错误.
+/// `hard_link` 对已存在目标原子失败，因此无需预检.两步不是对观察者透明的单一操作，但失败时不会覆盖
+/// 任何已有数据，并可能留下指向同一 inode 的源名与目标名.
+#[cfg(not(windows))]
+fn publish_archive_hard_link(source: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
+    fs::hard_link(source, target)?;
+    fs::remove_file(source)
 }
 
 /// 创建缺失的父目录.
@@ -1125,8 +1380,9 @@ pub struct FileSinkOptions {
     /// 批次级持久化；开启后每批等待存储设备.
     pub sync_each_batch: bool,
     /// 是否允许活动日志路径跟随符号链接.
-    /// Unix 默认 false（防御可写日志目录中被预置的 symlink）.
-    /// Windows 上目前只是建议值；reparse point 防护仍属后续加固项.
+    /// Unix 默认 false（`O_NOFOLLOW`）；Windows 默认 false（`FILE_FLAG_OPEN_REPARSE_POINT`
+    /// 打开链接本身并拒绝非常规文件），防御可写日志目录中被预置的链接.
+    /// 父目录本身仍视为受信任配置；如需防御父目录 junction，应在部署层限制目录权限.
     pub follow_symlinks: bool,
     /// 轮转归档的压缩算法；压缩成功后删除明文归档.
     pub compression: Option<Compression>,
@@ -1441,6 +1697,322 @@ mod fork_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::rotation::SizeRotation;
+
+    /// 独立临时目录；删除失败只留给操作系统回收，避免测试 panic 时掩盖原始断言.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        /// 创建进程内唯一目录；参数无，返回目录守卫.
+        fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("flare-sink-{label}-{}-{id}", std::process::id()));
+            fs::create_dir(&path).expect("create test directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        /// 清理测试目录；参数 `self`，返回无.
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 验证竞争目标已存在时 no-replace 发布保留旧归档和当前文件.
+    ///
+    /// 参数：无；断言：目标内容不变、源文件仍在、错误为 `AlreadyExists`.
+    #[test]
+    fn archive_publish_does_not_replace_existing_target() {
+        let dir = TestDir::new("publish-existing");
+        let source = dir.0.join("app.log");
+        let target = dir.0.join("app.log.1");
+        fs::write(&source, b"current-data").unwrap();
+        fs::write(&target, b"old-archive").unwrap();
+
+        let error = publish_archive(&source, &target).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&source).unwrap(), b"current-data");
+        assert_eq!(fs::read(&target).unwrap(), b"old-archive");
+    }
+
+    /// 验证无竞争时发布移动源文件并保留内容.
+    ///
+    /// 参数：无；断言：目标内容正确、源名消失.
+    #[test]
+    fn archive_publish_moves_source_when_target_is_absent() {
+        let dir = TestDir::new("publish-new");
+        let source = dir.0.join("app.log");
+        let target = dir.0.join("app.log.1");
+        fs::write(&source, b"current-data").unwrap();
+
+        publish_archive(&source, &target).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"current-data");
+        assert!(!source.exists());
+    }
+
+    /// 验证多步发布中途遇到竞争目标时保留已完成步骤，不覆盖也不回滚已有数据.
+    ///
+    /// 参数：无；断言：第一步已移动，第二步源文件保留，竞争目标内容不变.
+    #[test]
+    fn archive_publish_retains_completed_steps_after_conflict() {
+        let dir = TestDir::new("publish-partial");
+        let oldest = dir.0.join("app.log.2");
+        let oldest_target = dir.0.join("app.log.3");
+        let source = dir.0.join("app.log");
+        let occupied = dir.0.join("app.log.1");
+        fs::write(&oldest, b"oldest-data").unwrap();
+        fs::write(&source, b"current-data").unwrap();
+        publish_archive(&oldest, &oldest_target).unwrap();
+        // 确定性模拟另一进程在两步之间抢占最终目标，不依赖线程或 sleep 赌时序.
+        fs::write(&occupied, b"competing-archive").unwrap();
+
+        let error = publish_archive(&source, &occupied).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&oldest_target).unwrap(), b"oldest-data");
+        assert!(!oldest.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"current-data");
+        assert_eq!(fs::read(&occupied).unwrap(), b"competing-archive");
+    }
+
+    /// 验证硬链接 fallback 同样拒绝覆盖已有目标.
+    ///
+    /// 参数：无；断言：旧目标和源文件均保留，错误为 `AlreadyExists`.
+    #[cfg(unix)]
+    #[test]
+    fn archive_hard_link_fallback_does_not_replace_existing_target() {
+        let dir = TestDir::new("publish-link-existing");
+        let source = dir.0.join("app.log");
+        let target = dir.0.join("app.log.1");
+        fs::write(&source, b"current-data").unwrap();
+        fs::write(&target, b"old-archive").unwrap();
+
+        let error = publish_archive_hard_link(&source, &target).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&source).unwrap(), b"current-data");
+        assert_eq!(fs::read(&target).unwrap(), b"old-archive");
+    }
+
+    /// 验证硬链接 fallback 无竞争时发布成功.
+    ///
+    /// 参数：无；断言：目标内容正确、源名消失.
+    #[cfg(unix)]
+    #[test]
+    fn archive_hard_link_fallback_moves_source_when_target_is_absent() {
+        let dir = TestDir::new("publish-link-new");
+        let source = dir.0.join("app.log");
+        let target = dir.0.join("app.log.1");
+        fs::write(&source, b"current-data").unwrap();
+
+        publish_archive_hard_link(&source, &target).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"current-data");
+        assert!(!source.exists());
+    }
+
+    /// 验证在途压缩与归档移位步骤的冲突判定.
+    ///
+    /// 参数：无；断言：压缩源参与移位时为冲突；无关归档不冲突.
+    #[test]
+    fn compression_overlap_is_detected_for_shifted_archives() {
+        let dir = TestDir::new("compression-overlap");
+        let path = dir.0.join("app.log");
+        let sink = FileSink::new(
+            path.clone(),
+            FileSinkOptions {
+                rotation: Some(Rotation::Size(SizeRotation {
+                    max_bytes: 10,
+                    keep: 3,
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let archive = dir.0.join("app.log.1");
+        let mut inner = lock(&sink.inner);
+        inner.compression_sources.push(archive.clone());
+
+        assert!(inner.compression_overlaps(&[(archive.clone(), dir.0.join("app.log.2"))]));
+        assert!(!inner.compression_overlaps(&[(dir.0.join("app.log.2"), dir.0.join("app.log.3"))]));
+    }
+
+    /// 验证压缩完成消息会释放任务槽位并保留告警.
+    ///
+    /// 参数：无；断言：完成计数归零、源列表清空、失败结果进入 warning.
+    #[test]
+    fn compression_completion_releases_job_slot() {
+        let dir = TestDir::new("compression-complete");
+        let path = dir.0.join("app.log");
+        let sink = FileSink::new(path, FileSinkOptions::default()).unwrap();
+        let archive = dir.0.join("app.log.1");
+        let mut inner = lock(&sink.inner);
+        inner.compression_jobs = 1;
+        inner.compression_sources.push(archive.clone());
+        inner
+            .compression_done_tx
+            .send((archive, Err(io::Error::other("boom"))))
+            .unwrap();
+
+        inner.drain_compression();
+
+        assert_eq!(inner.compression_jobs, 0);
+        assert!(inner.compression_sources.is_empty());
+        assert_eq!(inner.health.compression_jobs.load(Ordering::Relaxed), 0);
+        assert!(
+            inner
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("archive compression failed")),
+            "{:?}",
+            inner.warnings
+        );
+    }
+
+    /// 验证 close 对压缩的等待是有界的.
+    ///
+    /// 参数：无；断言：零预算立即返回 false，不 join 不存在的线程，源归档状态保留.
+    #[test]
+    fn compression_wait_is_bounded() {
+        let dir = TestDir::new("compression-wait");
+        let path = dir.0.join("app.log");
+        let sink = FileSink::new(path, FileSinkOptions::default()).unwrap();
+        let mut inner = lock(&sink.inner);
+        inner.compression_jobs = 1;
+        let started = Instant::now();
+        assert!(!inner.wait_compression(Duration::ZERO));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "wait exceeded its budget"
+        );
+        inner.compression_jobs = 0;
+    }
+
+    /// 验证 flush 不会等待在途压缩.
+    ///
+    /// 参数：无；断言：压缩任务计数为 1 时 flush 仍在毫秒级返回，writer 不会被大归档停住.
+    #[test]
+    fn flush_does_not_wait_for_inflight_compression() {
+        let dir = TestDir::new("flush-compression");
+        let path = dir.0.join("app.log");
+        let sink = FileSink::new(path, FileSinkOptions::default()).unwrap();
+        sink.write_preformatted_block(Level::Info, "line").unwrap();
+        {
+            let mut inner = lock(&sink.inner);
+            inner.compression_jobs = 1;
+        }
+        let started = Instant::now();
+        sink.flush().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "flush waited for archive compression"
+        );
+        // 清空手工注入的任务计数，避免后续 close 无意义等待.
+        lock(&sink.inner).compression_jobs = 0;
+    }
+
+    /// 验证公开写入路径轮转时不覆盖已有归档数据.
+    ///
+    /// 参数：无；断言：旧归档按编号移位到 `.2`，`.1` 是新归档，活动文件继续写，计数正确.
+    #[test]
+    fn rollover_with_existing_archive_shifts_without_overwrite() {
+        let dir = TestDir::new("rollover-existing");
+        let path = dir.0.join("app.log");
+        let archive = dir.0.join("app.log.1");
+        let shifted = dir.0.join("app.log.2");
+        fs::write(&archive, b"old-archive").unwrap();
+        let sink = FileSink::new(
+            path.clone(),
+            FileSinkOptions {
+                rotation: Some(Rotation::Size(SizeRotation {
+                    max_bytes: 1,
+                    keep: 7,
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        sink.write_preformatted_block(Level::Info, "first").unwrap();
+        sink.write_preformatted_block(Level::Info, "second")
+            .unwrap();
+        sink.close_checked().unwrap();
+
+        assert_eq!(fs::read(&shifted).unwrap(), b"old-archive");
+        let new_archive = fs::read_to_string(&archive).unwrap();
+        assert!(new_archive.contains("first"), "{new_archive:?}");
+        let current = fs::read_to_string(&path).unwrap();
+        assert!(
+            current.contains("second"),
+            "missing second record: {current:?}"
+        );
+        let health = sink.health();
+        assert_eq!(health.rollovers, 1);
+        assert_eq!(health.rollover_errors, 0);
+        assert_eq!(health.warnings, 0);
+    }
+
+    /// 验证目录占住归档目标时轮转被阻塞且不移动其他归档.
+    ///
+    /// 参数：无.
+    /// 断言：`.1` 是目录、`.2` 是普通归档时，首次轮转只记错误/降级并继续写当前文件；
+    /// 清掉退避后再次尝试仍不会把 `.2` 移成 `.3`，错误计数继续增长.
+    #[test]
+    fn rollover_directory_target_blocks_without_shifting_archives() {
+        let dir = TestDir::new("rollover-dir-block");
+        let path = dir.0.join("app.log");
+        let blocked = dir.0.join("app.log.1");
+        let archive = dir.0.join("app.log.2");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(&archive, b"old-archive").unwrap();
+        let sink = FileSink::new(
+            path.clone(),
+            FileSinkOptions {
+                rotation: Some(Rotation::Size(SizeRotation {
+                    max_bytes: 1,
+                    keep: 7,
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        sink.write_preformatted_block(Level::Info, "first").unwrap();
+        sink.write_preformatted_block(Level::Info, "second")
+            .unwrap();
+        sink.close_checked().unwrap();
+
+        assert!(archive.exists(), "archive was moved despite blocked target");
+        assert!(!dir.0.join("app.log.3").exists(), "archive shifted to .3");
+        let current = fs::read_to_string(&path).unwrap();
+        assert!(
+            current.contains("first"),
+            "active file lost records: {current:?}"
+        );
+        let health = sink.health();
+        assert_eq!(health.rollovers, 0, "{health:?}");
+        assert_eq!(health.rollover_errors, 1, "{health:?}");
+        assert!(health.rotation_degraded, "{health:?}");
+
+        // 重试路径：清掉退避窗口后再执行一次 rollover，阻塞对必须先检查，
+        // 不能先去移动 `.2 -> .3`.
+        {
+            let mut inner = lock(&sink.inner);
+            inner.rotation_retry_at = None;
+            inner.rollover().unwrap();
+        }
+        assert!(archive.exists(), "retry moved the archive despite block");
+        assert!(
+            !dir.0.join("app.log.3").exists(),
+            "retry shifted archive to .3"
+        );
+        assert!(sink.health().rollover_errors >= 2);
+    }
 
     /// 验证健康检查不等待 writer 的 `inner` 锁.
     ///
@@ -1471,5 +2043,42 @@ mod tests {
         handle.join().expect("health probe thread");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Windows：默认拒绝跟随日志路径符号链接.
+    ///
+    /// 参数：无；断言：预置链接时写入失败、目标内容不变；显式 `follow_symlinks=true` 时允许跟随.
+    /// 无创建符号链接权限（未开启开发者模式）时跳过；与 Unix 同名测试保持同一语义.
+    #[cfg(windows)]
+    #[test]
+    fn symlink_log_path_is_rejected_on_windows() {
+        let dir = TestDir::new("symlink-windows");
+        let victim = dir.0.join("victim.txt");
+        fs::write(&victim, b"do-not-touch").unwrap();
+        let log_path = dir.0.join("app.log");
+        if std::os::windows::fs::symlink_file(&victim, &log_path).is_err() {
+            return;
+        }
+        let sink = FileSink::new(log_path.clone(), FileSinkOptions::default()).unwrap();
+        assert!(
+            Sink::write(&sink, &Record::new(Level::Info, "must-not-follow")).is_err(),
+            "symlinked log path must be rejected"
+        );
+        drop(sink);
+        assert_eq!(fs::read(&victim).unwrap(), b"do-not-touch");
+
+        let allowed = FileSink::new(
+            log_path,
+            FileSinkOptions {
+                follow_symlinks: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Sink::write(&allowed, &Record::new(Level::Info, "intentional-follow")).unwrap();
+        allowed.close_checked().unwrap();
+        assert!(fs::read_to_string(&victim)
+            .unwrap()
+            .contains("intentional-follow"));
     }
 }

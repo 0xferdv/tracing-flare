@@ -4,7 +4,7 @@
 //! 1. 生产者只做级别过滤、格式化，然后入队；不打开文件、不持有 sink 锁.
 //! 2. 每个 logger 有且只有一个 writer 线程；sink 的 write/flush/close 只在该线程执行.
 //! 3. 队列容量固定.`Overflow::Drop` 直接丢新记录并计数；`Overflow::Block` 最多等待
-//!    `timeout`，超时同样丢弃并计数.
+//!    [`MAX_BLOCK_WAIT`]（5 秒），期间一旦开始关停立即放弃，超时同样丢弃并计数.
 //! 4. `flush` 是队列屏障：写入 Flush 控制消息，writer 处理完它之前的记录后 flush sink，
 //!    再回 ack.`close` 是关停屏障：拒绝新记录，排空队列，flush 并 close sink.
 //! 5. 配置更新（增删 sink、改级别）用原子发布；reader（writer）不拿写锁.
@@ -16,14 +16,16 @@
 //! 关键不变量：
 //! - 同一个 logger 内记录顺序与入队顺序一致；
 //! - 任何 sink 的 panic 或返回错误都不能让 writer 退出；
-//! - 自己不等待自己：writer 内部的 sink 调用同 logger 的 flush/close 会立即返回 false；
+//! - 任意 writer 线程不等待任何 Flare logger：入队按 reentrant 丢弃，flush/close/reopen
+//!   与 sink 表修改立即返回 false；
 //! - `alive` 只在 writer 完成收尾后置 false；`stopped` 只在 close 观测到它之后置 true.
 
 mod worker;
 
-use worker::{run_worker, Msg};
+use worker::{close_removed_sink, run_worker, Msg};
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,11 +37,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static NEXT_LOGGER_ID: AtomicU64 = AtomicU64::new(1);
 
 use arc_swap::ArcSwap;
-use crossbeam_channel::{bounded, RecvTimeoutError, SendTimeoutError, Sender, TrySendError};
+use crossbeam_channel::{bounded, RecvTimeoutError, Sender, TrySendError};
 
 use crate::config::RateLimit;
 use crate::engine::level::Level;
 use crate::engine::record::{FieldValue, Record};
+use crate::resource::{FilePermit, WriterPermit};
 
 /// 单个 writer 批次最多携带的记录条数.
 ///
@@ -86,8 +89,31 @@ pub const MAX_SHARDS: usize = 16;
 /// 记录数打包进 `QueueBudget` 的高 20 位；1,048,575 条已远高于默认 65k/262k 队列.
 pub(crate) const MAX_QUEUE_RECORDS: usize = (1 << 20) - 1;
 
-/// 单 logger 队列字节预算上限（44 位，约 16 TiB）.
+/// 单 logger 队列字节预算上限.
+///
+/// 64 位平台为 44 位（约 16 TiB），与 [`QueueBudget`] 的字节字段一致；32 位平台取 `usize::MAX`，
+/// 避免 `1 << 44` 在编译期溢出；单条记录仍受 [`MAX_RECORD_BYTES`] 约束.
+#[cfg(target_pointer_width = "64")]
 pub(crate) const MAX_QUEUE_BYTES: usize = (1 << 44) - 1;
+/// 单 logger 队列字节预算上限（32 位）.
+#[cfg(not(target_pointer_width = "64"))]
+pub(crate) const MAX_QUEUE_BYTES: usize = usize::MAX;
+
+/// 全进程队列字节容量上限（64 位 32 GiB；32 位 `usize::MAX`）.
+///
+/// 参数/返回值：无.
+/// 该预算按 logger 构造时的配置容量一次性预留，而不是每条记录做全局 CAS；多个 Router/分片共享.
+#[cfg(target_pointer_width = "64")]
+pub(crate) const MAX_PROCESS_QUEUE_BYTES: usize = 32 * 1024 * 1024 * 1024;
+/// 全进程队列字节容量上限（32 位）.
+#[cfg(not(target_pointer_width = "64"))]
+pub(crate) const MAX_PROCESS_QUEUE_BYTES: usize = usize::MAX;
+
+/// 全进程队列记录容量上限.
+///
+/// 参数/返回值：无.
+/// 默认 65,536 条队列可支持约 2,048 个 service；达到上限后构造失败而不是继续占用内存.
+pub(crate) const MAX_PROCESS_QUEUE_RECORDS: usize = 128 * 1024 * 1024;
 
 /// 估算记录在队列/批次中的成本.
 ///
@@ -120,19 +146,10 @@ thread_local! {
 ///
 /// 参数：无.
 /// 返回值：当前线程 TLS 中是否记录了 writer runtime id.
-/// 用途：tracing layer 用它做递归防火墙；logger 控制操作用它拒绝“自己的 writer 等待自己”.
+/// 用途：tracing layer 用它做递归防火墙；logger 的入队与 flush/reopen/close/add_sink 也用它：
+/// writer 线程内不允许再进入任何 Flare logger 的阻塞等待，否则可能形成跨 logger 的等待环.
 pub fn is_writer_thread() -> bool {
     WRITER_ID.with(|cell| cell.get().is_some())
-}
-
-/// 判断当前线程是否是指定 logger 的 writer.
-///
-/// 参数：`id` 是目标 runtime id.
-/// 返回值：是否匹配.
-/// 按 id 而不是 bool 判断，允许 sink 在writer 线程内操作另一个 logger 的 flush/close（不会自锁），
-/// 但拒绝操作自己的.
-fn is_writer_for(id: u64) -> bool {
-    WRITER_ID.with(|cell| cell.get() == Some(id))
 }
 
 /// 计算距离 deadline 的剩余时间.
@@ -156,6 +173,19 @@ fn shard_budget(deadline: Instant, shards_left: usize) -> Duration {
         rem
     } else {
         rem / u32::try_from(shards_left).unwrap_or(u32::MAX)
+    }
+}
+
+/// 计算一次入队允许等待的截止时刻.
+///
+/// 参数：`started` 是本次入队开始时刻；`overflow` 是满队列策略.
+/// 返回值：`Block` 为开始时刻加等待上限；`Drop` 不等待，返回开始时刻.
+/// 预算等待与 channel 等待共享同一个截止时刻，避免最坏等待翻倍.
+fn block_deadline(started: Instant, overflow: Overflow) -> Instant {
+    match overflow {
+        Overflow::Drop => started,
+        // 上限已在构建期限制为 MAX_BLOCK_WAIT，加法不会溢出.
+        Overflow::Block(timeout) => started + timeout,
     }
 }
 
@@ -263,19 +293,46 @@ impl RateLimitState {
 /// 参数/字段说明：
 /// - `records`：待提交记录；
 /// - `bytes`：当前批次的累计估算字节数，仅用于诊断和容量提示；
-/// - `min_level`/`max_cost`：批次内级别最小值和成本最大值，供提交时的 O(1) 快路径判断.
+/// - `min_level`/`max_cost`：批次内级别最小值和成本最大值，供提交时的 O(1) 快路径判断；
+/// - `all_json`：是否所有记录均标记为 JSON；空批次为 true，push/clear/take 后始终与 records 一致.
 ///
 /// 约束：记录在 `push` 时计算一次成本，提交后不可修改；批次容量没有硬上限，但
 /// `log_batch` 会按 `BATCH_MAX`/`BATCH_BYTES_MAX` 切分，不会把整批一次性放进队列.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub struct RecordBatch {
     records: Vec<Record>,
     bytes: usize,
     min_level: Option<Level>,
     max_cost: usize,
+    /// 批次内是否全为 JSON；只随 push/clear/take 更新，快路径不扫描记录.
+    all_json: bool,
     /// 关联 logger 的批次池；`None` 表示调用方自建批次，不参与池化.
     pool: Option<Arc<BatchPool>>,
+}
+
+impl Default for RecordBatch {
+    /// 创建与 [`RecordBatch::new`] 一致的空批次.
+    ///
+    /// 参数：无；返回值：空批次.
+    /// 手写而不 derive：`all_json` 对空批次的语义是 true，derive 会得到 false 并让空批次
+    /// 在 JSON-only logger 上走错快慢路径判断.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for RecordBatch {
+    /// 把批次向量归还 logger 池.
+    ///
+    /// 参数：`self`；返回值：无.
+    /// 调用方直接丢弃未提交批次时，向量不应随批次一起释放；池内回收有容量上限，
+    /// 超过 `BATCH_MAX` 的异常大批次仍直接释放，避免长期占内存.
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.recycle(std::mem::take(&mut self.records));
+        }
+    }
 }
 
 impl RecordBatch {
@@ -297,6 +354,7 @@ impl RecordBatch {
             bytes: 0,
             min_level: None,
             max_cost: 0,
+            all_json: true,
             pool: None,
         }
     }
@@ -311,6 +369,7 @@ impl RecordBatch {
             bytes: 0,
             min_level: None,
             max_cost: 0,
+            all_json: true,
             pool: Some(pool),
         }
     }
@@ -327,6 +386,7 @@ impl RecordBatch {
             None => record.level,
         });
         self.max_cost = self.max_cost.max(cost);
+        self.all_json &= record.json;
         // 上一次提交把 records 交给 channel 后容量为 0；从池里取回 writer 回收的向量.
         if self.records.capacity() == 0 {
             if let Some(pool) = &self.pool {
@@ -366,6 +426,7 @@ impl RecordBatch {
         self.bytes = 0;
         self.min_level = None;
         self.max_cost = 0;
+        self.all_json = true;
     }
 }
 
@@ -448,38 +509,93 @@ pub enum Overflow {
     /// 最多等待 `timeout` 获取空位，超时后丢弃新记录.
     ///
     /// 不要在异步执行器线程上使用；tracing layer 和 Python async 路径始终走非阻塞入口.
+    /// `timeout` 不得超过 [`MAX_BLOCK_WAIT`]，超过的配置在构建期被拒绝.
     Block(Duration),
 }
 
+/// `Overflow::Block` 允许的最长等待.
+///
+/// 生产路径的阻塞等待必须有硬上限：日志队列的故障不能把业务线程永久卡住.
+/// 该值同时覆盖“等预算”和“等 channel 空位”；等待期间一旦开始关停立即放弃.
+pub const MAX_BLOCK_WAIT: Duration = Duration::from_secs(5);
+
 /// sink 写入失败的错误类型.
 ///
-/// 这里只保留文本，不强制 sink 依赖具体错误库；runtime 只做计数和一次性告警.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
+/// 保留展示文本和 IO 错误的 `kind`/source，同时继续支持 `Clone + Eq`.
+/// source 使用 `Arc<io::Error>`，因为 `io::Error` 本身不实现 `Clone`；相等性继续只比较 message.
+#[derive(Clone, Debug)]
 pub struct SinkError {
     message: String,
+    /// IO 错误类别；纯文本错误使用 `ErrorKind::Other`.
+    kind: io::ErrorKind,
+    /// 底层 IO 错误；纯文本错误为 None.
+    source: Option<Arc<io::Error>>,
+}
+
+impl std::fmt::Display for SinkError {
+    /// 输出面向人的错误文本；参数/返回值：标准格式化接口.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SinkError {
+    /// 返回底层 IO 错误.
+    ///
+    /// 参数：无.
+    /// 返回值：`&io::Error` 的 trait object；没有 source 时为 None.
+    /// 手写而不是 thiserror 的 `Arc<io::Error>` source，保证调用方可以 `downcast_ref::<io::Error>()`.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
 }
 
 impl SinkError {
     /// 创建只含文本的 sink 错误.
     ///
     /// 参数：`message` 是面向人的失败说明.
-    /// 返回值：可跨线程传递的错误；不保存`io::Error` 的 source，因为 runtime 只做计数/告警，不把它
-    /// 返回给业务热路径.
+    /// 返回值：可跨线程传递的错误；没有底层 source.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            kind: io::ErrorKind::Other,
+            source: None,
         }
+    }
+
+    /// 返回错误类别.
+    ///
+    /// 参数：无.
+    /// 返回值：IO 错误的 kind；纯文本错误为 `ErrorKind::Other`.
+    pub fn kind(&self) -> io::ErrorKind {
+        self.kind
     }
 }
 
-impl From<io::Error> for SinkError {
-    /// 把 IO 错误转成 sink 错误文本.
+impl PartialEq for SinkError {
+    /// 比较展示文本，保持既有 `PartialEq` 语义.
     ///
-    /// 参数：`error` 是底层 IO 错误；返回值：`SinkError`.
-    /// 实现保留错误展示文本，但runtime 不会把它向上抛，而是计入 `write_errors`/健康快照.
+    /// 参数：`other` 是另一个错误；返回值：message 相同为 true.
+    /// 原因：`io::Error` 不支持 `Eq`，source 仅用于排障，不参与错误值的相等性判断.
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+    }
+}
+
+impl Eq for SinkError {}
+
+impl From<io::Error> for SinkError {
+    /// 把 IO 错误转成 sink 错误，并保留结构化类别与 source.
+    ///
+    /// 参数：`error` 是底层 IO 错误；返回值：可 clone 且保留 source chain 的 `SinkError`.
     fn from(error: io::Error) -> Self {
-        Self::new(error.to_string())
+        Self {
+            kind: error.kind(),
+            message: error.to_string(),
+            source: Some(Arc::new(error)),
+        }
     }
 }
 
@@ -503,6 +619,10 @@ impl From<&str> for SinkError {
 /// 单个 shard 内，runtime 保证同一 logger 的 sink 调用只在 writer 线程串行发生；
 /// `shards > 1` 且多个 shard 共享同一 sink 时，调用会并发发生，自定义 sink 必须自己保证内部
 /// 状态安全，或为每个 shard 提供独立 sink.
+///
+/// 实现运行在 writer 线程内；禁止在实现中向任何 Flare logger 入队或调用其
+/// flush/close/reopen——writer 线程上的这些操作会被直接拒绝并计 `Reentrant`.
+/// 实现不应 panic；错误由 runtime 隔离并计数，writer 继续处理后续记录.
 pub trait Sink: Send + Sync {
     /// 写单条记录.
     ///
@@ -592,6 +712,138 @@ pub trait Sink: Send + Sync {
     }
 }
 
+/// 单个 sink 保留的最近错误/panic 数量.
+///
+/// 错误观测只在失败时更新，但失败风暴也不能无限占用内存.
+const ERROR_OBSERVATION_MAX: usize = 8;
+/// 单条观测消息的最大字符数.
+const ERROR_MESSAGE_MAX: usize = 1_024;
+/// 单条观测 source chain 的最大字符数.
+const ERROR_SOURCE_MAX: usize = 2_048;
+/// source chain 最多展开的节点数，防止异常错误实现形成循环.
+const ERROR_SOURCE_NODES_MAX: usize = 8;
+
+/// sink 失败观测的结构化快照.
+///
+/// 只保存有界文本，不保存 `dyn Error`；调用方可以在健康检查中直接序列化.
+/// `sequence` 在共享错误环内递增；同一环被多个 shard 快照时，合并阶段按统计身份整组跳过，
+/// 不同环则各自保留观测.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
+pub struct SinkErrorObservation {
+    /// 共享错误环内的递增序号，从 1 开始.
+    pub sequence: u64,
+    /// 失败调用：write、write_batch、write_batch_all、write_preformatted_block、flush、close 或 reopen.
+    pub operation: String,
+    /// 有界的错误展示文本或 panic payload.
+    pub message: String,
+    /// IO 错误类别或 Panic.
+    pub kind: String,
+    /// 有界的 source chain 文本；纯文本错误和 panic 没有 source.
+    pub source: Option<String>,
+}
+
+/// 每个 sink 配置共享的有界错误观测环.
+#[derive(Debug)]
+struct ErrorRing {
+    entries: Mutex<VecDeque<SinkErrorObservation>>,
+    sequence: AtomicU64,
+}
+
+impl Default for ErrorRing {
+    /// 创建空错误环；参数无.
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(VecDeque::with_capacity(ERROR_OBSERVATION_MAX)),
+            sequence: AtomicU64::new(1),
+        }
+    }
+}
+
+impl ErrorRing {
+    /// 追加一条观测，达到容量时淘汰最旧项.
+    ///
+    /// 参数：`operation` 是调用名；`message`/`kind` 已由调用方限制长度；`source` 是可选 source chain.
+    /// 返回值：无.
+    /// 序号在锁内分配，保证共享环的观测顺序与写入顺序一致；Mutex 只在失败路径和快照路径使用.
+    fn push(&self, operation: &str, message: &str, kind: &str, source: Option<String>) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        if entries.len() == ERROR_OBSERVATION_MAX {
+            entries.pop_front();
+        }
+        entries.push_back(SinkErrorObservation {
+            sequence,
+            operation: bounded_text(operation, ERROR_MESSAGE_MAX),
+            message: bounded_text(message, ERROR_MESSAGE_MAX),
+            kind: bounded_text(kind, ERROR_MESSAGE_MAX),
+            source,
+        });
+    }
+
+    /// 读取最近观测，参数无；返回值：按时间顺序排列的副本.
+    fn snapshot(&self) -> Vec<SinkErrorObservation> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+/// 按 Unicode 字符边界截断文本，并添加明确截断标记.
+///
+/// 参数：`text` 是原始文本；`max_chars` 是含标记在内的字符上限.
+/// 返回值：长度有界且不会拆开 UTF-8 字符的文本.
+/// 只在失败观测路径调用，避免为正常日志引入额外分配.
+fn bounded_text(text: &str, max_chars: usize) -> String {
+    const SUFFIX: &str = "...";
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(SUFFIX.chars().count());
+    let mut output: String = text.chars().take(keep).collect();
+    output.push_str(SUFFIX);
+    output
+}
+
+/// 把错误 source chain 展开为有界文本.
+///
+/// 参数：`error` 是最外层错误.
+/// 返回值：逐层展示文本；没有 source 时为 None.
+/// 最多展开 [`ERROR_SOURCE_NODES_MAX`] 层，防止异常 source 实现循环.
+fn bounded_source(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut text = String::new();
+    // 顶层错误已经作为 `message` 记录；source 只展开它的因果链，避免在观测里重复同一句.
+    let mut current = error.source();
+    let mut nodes = 0usize;
+    while let Some(source) = current {
+        if nodes == ERROR_SOURCE_NODES_MAX {
+            text.push_str("...");
+            break;
+        }
+        if !text.is_empty() {
+            text.push_str(" -> ");
+        }
+        text.push_str(&bounded_text(&source.to_string(), ERROR_SOURCE_MAX / 4));
+        nodes += 1;
+        current = source.source();
+    }
+    if nodes == 0 {
+        None
+    } else {
+        Some(bounded_text(&text, ERROR_SOURCE_MAX))
+    }
+}
+
+/// sink 统计身份的下一个编号.
+static NEXT_SINK_STATS_ID: AtomicU64 = AtomicU64::new(1);
+
 /// sink 配置：名字、落点、级别区间和统计计数.
 ///
 /// 级别区间为 `[min_level, max_level)`：
@@ -608,12 +860,25 @@ pub struct SinkConfig {
     pub min_level: Option<Level>,
     /// 上界（不含）；`None` 不设上界.
     pub max_level: Option<Level>,
-    /// 成功交给 sink 的累计条数.
+    /// 成功交给 sink 的累计记录条数；与 delivered 相同，保留旧字段语义.
     writes: Arc<AtomicU64>,
+    /// 实际提交给 sink 的记录条数；失败和 panic 的整批都计入.
+    attempted: Arc<AtomicU64>,
+    /// 成功写入的累计记录条数.
+    delivered: Arc<AtomicU64>,
+    /// 调用返回错误的记录条数；批次错误按本批全部记录计.
+    failed: Arc<AtomicU64>,
+    /// panic 涉及的记录条数；批次 panic 按本批全部记录计.
+    panicked: Arc<AtomicU64>,
     /// sink 返回错误的次数（按调用，不按条）.
     errors: Arc<AtomicU64>,
-    /// sink panic 次数.
-    panics: Arc<AtomicU64>,
+    /// sink panic 的调用次数，保留原 errors/panics 调用口径.
+    panic_calls: Arc<AtomicU64>,
+    /// 共享的有界错误观测环；clone 配置不会复制观测历史.
+    observations: Arc<ErrorRing>,
+    /// 统计身份；同一次 `SinkConfig::new` 的克隆共享编号与同一组计数原子.
+    /// 多 shard 合并时据此识别“同一个 sink 被重复快照”，避免计数被 shard 数放大.
+    stats_id: u64,
 }
 
 impl SinkConfig {
@@ -631,9 +896,24 @@ impl SinkConfig {
             min_level: None,
             max_level: None,
             writes: Arc::new(AtomicU64::new(0)),
+            attempted: Arc::new(AtomicU64::new(0)),
+            delivered: Arc::new(AtomicU64::new(0)),
+            failed: Arc::new(AtomicU64::new(0)),
+            panicked: Arc::new(AtomicU64::new(0)),
             errors: Arc::new(AtomicU64::new(0)),
-            panics: Arc::new(AtomicU64::new(0)),
+            panic_calls: Arc::new(AtomicU64::new(0)),
+            observations: Arc::new(ErrorRing::default()),
+            stats_id: NEXT_SINK_STATS_ID.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// 返回统计身份.
+    ///
+    /// 参数：无；返回值：同一 `SinkConfig` 克隆共享的编号.
+    /// 供 writer 在关闭被移除 sink 前核对它是否已重新加入当前表.
+    #[inline]
+    pub(crate) fn stats_id(&self) -> u64 {
+        self.stats_id
     }
 
     /// 设置 sink 的级别区间 `[min, max)`.
@@ -662,6 +942,55 @@ impl SinkConfig {
         true
     }
 
+    /// 记录一次写入调用尝试的记录数.
+    ///
+    /// 参数：`count` 是本批提交的记录数；flush/close/reopen 传 0.
+    /// 返回值：无.计数只用于观测，使用 `Relaxed`.
+    pub(crate) fn record_attempt(&self, count: usize) {
+        self.attempted.fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    /// 记录一次成功写入的记录数.
+    ///
+    /// 参数：`count` 是成功记录数；返回值：无.
+    pub(crate) fn record_success(&self, count: usize) {
+        self.writes.fetch_add(count as u64, Ordering::Relaxed);
+        self.delivered.fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    /// 记录返回错误的调用及其涉及记录.
+    ///
+    /// 参数：`error` 是保留 source 的 sink 错误；`operation` 是调用名；`count` 是失败记录数.
+    /// 返回值：无.批次错误无法指出部分成功，因此按整批记录计 failed.
+    pub(crate) fn record_error(&self, error: &SinkError, operation: &str, count: usize) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        self.failed.fetch_add(count as u64, Ordering::Relaxed);
+        let kind = format!("{:?}", error.kind);
+        self.observations
+            .push(operation, &error.message, &kind, bounded_source(error));
+    }
+
+    /// 记录 panic 调用及其涉及记录.
+    ///
+    /// 参数：`payload` 是 panic payload；`operation` 是调用名；`count` 是失败记录数.
+    /// 返回值：无.panic 也属于调用错误，因此同步增加 `errors` 和 `panic_calls`.
+    pub(crate) fn record_panic(
+        &self,
+        payload: &(dyn std::any::Any + Send),
+        operation: &str,
+        count: usize,
+    ) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        self.panic_calls.fetch_add(1, Ordering::Relaxed);
+        self.panicked.fetch_add(count as u64, Ordering::Relaxed);
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string panic payload");
+        self.observations.push(operation, message, "Panic", None);
+    }
+
     /// 生成该 sink 的统计快照.
     ///
     /// 参数：无.
@@ -671,13 +1000,21 @@ impl SinkConfig {
         let health = self.sink.health().unwrap_or_default();
         SinkStat {
             name: self.name.clone(),
+            attempted: self.attempted.load(Ordering::Relaxed),
             writes: self.writes.load(Ordering::Relaxed),
+            delivered: self.delivered.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            panicked: self.panicked.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
-            panics: self.panics.load(Ordering::Relaxed),
+            panic_calls: self.panic_calls.load(Ordering::Relaxed),
+            panics: self.panic_calls.load(Ordering::Relaxed),
+            recent_errors: self.observations.snapshot(),
             rollovers: health.rollovers,
             rollover_errors: health.rollover_errors,
             warnings: health.warnings,
             compression_jobs: health.compression_jobs,
+            rotation_degraded: health.rotation_degraded,
+            stats_id: self.stats_id,
         }
     }
 }
@@ -724,12 +1061,24 @@ fn sink_config_error(config: &SinkConfig) -> Option<String> {
 pub struct SinkStat {
     /// sink 名.
     pub name: String,
-    /// 成功交给 sink 的记录条数（按批累加）.
+    /// 提交给 sink 的记录条数；等于 delivered + failed + panicked.
+    pub attempted: u64,
+    /// 成功交给 sink 的记录条数（按批累加）；保留旧字段语义.
     pub writes: u64,
-    /// 写入/刷新/关闭失败的次数（按调用，不是记录条数）.
+    /// 成功写入的记录条数；与 writes 相同.
+    pub delivered: u64,
+    /// 返回错误的记录条数；批次错误按整批记录计.
+    pub failed: u64,
+    /// panic 涉及的记录条数；批次 panic 按整批记录计.
+    pub panicked: u64,
+    /// 写入/刷新/关闭/重开失败的调用次数（包含 panic）.
     pub errors: u64,
-    /// sink panic 次数.
+    /// panic 的调用次数（不含返回错误）.
+    pub panic_calls: u64,
+    /// 保留旧字段：panic 的调用次数，与 panic_calls 相同.
     pub panics: u64,
+    /// 最近错误/panic；最多 8 条，按时间顺序排列.
+    pub recent_errors: Vec<SinkErrorObservation>,
     /// 文件类 sink 完成的轮转次数.
     pub rollovers: u64,
     /// 轮转失败并退避的次数.
@@ -738,6 +1087,12 @@ pub struct SinkStat {
     pub warnings: u64,
     /// 该 sink 当前拥有的压缩任务数.
     pub compression_jobs: usize,
+    /// 轮转是否处于降级状态（最近一次轮转失败，正在退避重试）.
+    pub rotation_degraded: bool,
+    /// 统计身份；同一 `SinkConfig` 的克隆共享该编号.
+    /// 只用于多 shard 合并去重，不属于面向用户的统计口径.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    stats_id: u64,
 }
 
 /// sink 自报的可选健康细节.
@@ -755,6 +1110,10 @@ pub struct SinkHealth {
     pub warnings: u64,
     /// 当前压缩任务数.
     pub compression_jobs: usize,
+    /// 轮转是否处于降级状态（失败后退避中）.
+    ///
+    /// 文件仍在正常写入；该标志表示归档发布暂时受阻，监控应关注磁盘/权限/杀软占用.
+    pub rotation_degraded: bool,
 }
 
 /// 记录被丢弃的原因.
@@ -945,17 +1304,26 @@ impl ProducerCounter {
     }
 }
 
+/// 队列预算的峰值观测，单独占用 cache line.
+///
+/// 字段：`records`/`bytes` 是进程内观测到的峰值；只在快照路径 `fetch_max`，入队 CAS 不触碰，
+/// 避免观测写入与预算更新争用同一条缓存行.
+#[repr(align(64))]
+struct PeakCounters {
+    records: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
 /// 队列预算：用一个 64 位原子同时约束记录数和估算字节数.
 ///
-/// 字段：`state` 高 20 位是记录数，低 44 位是字节数；`peak_*` 是进程内观测到的峰值.
+/// 字段：`state` 高 20 位是记录数，低 44 位是字节数；`peaks` 是进程内观测到的峰值.
 /// 一次 CAS 同时预留两个维度，避免“先占记录、再占字节”的中间状态；记录数上限由
 /// [`MAX_QUEUE_RECORDS`] 保证，字节上限由 [`MAX_QUEUE_BYTES`] 保证.
 /// 记录数预算无法约束 16 MiB 大消息的聚合内存，因此生产路径必须同时检查字节.
 #[repr(align(64))]
 struct QueueBudget {
     state: AtomicU64,
-    peak_records: AtomicUsize,
-    peak_bytes: AtomicUsize,
+    peaks: PeakCounters,
 }
 
 /// 字节字段在打包预算中的位数.
@@ -968,8 +1336,10 @@ impl QueueBudget {
     const fn new() -> Self {
         Self {
             state: AtomicU64::new(0),
-            peak_records: AtomicUsize::new(0),
-            peak_bytes: AtomicUsize::new(0),
+            peaks: PeakCounters {
+                records: AtomicUsize::new(0),
+                bytes: AtomicUsize::new(0),
+            },
         }
     }
 
@@ -1034,14 +1404,108 @@ impl QueueBudget {
         let records = (state >> QUEUE_BYTE_BITS) as usize;
         let bytes = (state & QUEUE_BYTE_MASK) as usize;
         let peak_records = self
-            .peak_records
+            .peaks
+            .records
             .fetch_max(records, Ordering::Relaxed)
             .max(records);
         let peak_bytes = self
-            .peak_bytes
+            .peaks
+            .bytes
             .fetch_max(bytes, Ordering::Relaxed)
             .max(bytes);
         (records, bytes, peak_records, peak_bytes)
+    }
+}
+
+/// 全进程已预留的队列记录容量.
+static PROCESS_QUEUE_RECORDS: AtomicUsize = AtomicUsize::new(0);
+/// 全进程已预留的队列字节容量.
+static PROCESS_QUEUE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// 一个 logger 队列在进程预算中的容量租约.
+///
+/// 字段：`records/bytes` 是构造时预留的容量；`bytes` 至少包含 bounded channel 预分配的槽位内存；
+/// `epoch` 是申请时的资源 epoch.
+/// 设计原因：按容量一次性预留把全局预算检查移出每条记录热路径，同时仍能阻止多个 Router 无界累加队列.
+struct ProcessQueuePermit {
+    records: usize,
+    bytes: usize,
+    epoch: u64,
+}
+
+impl ProcessQueuePermit {
+    /// 预留一个队列的完整容量.
+    ///
+    /// 参数：`records/bytes` 是该 logger 分片的队列容量（记录数与负载字节预算）.
+    /// 返回值：成功租约；任一维度超过进程上限时为 None.
+    /// 预留字节会把 channel 槽位数组的内存也算进去，避免 `max_queued_bytes=1` 绕过实际内存预算.
+    fn try_acquire(records: usize, bytes: usize) -> Option<Self> {
+        let slot_bytes = records.saturating_mul(std::mem::size_of::<Msg>());
+        let reserved_bytes = bytes.max(slot_bytes);
+        if records > MAX_PROCESS_QUEUE_RECORDS || reserved_bytes > MAX_PROCESS_QUEUE_BYTES {
+            return None;
+        }
+        if !reserve_capacity(&PROCESS_QUEUE_RECORDS, records, MAX_PROCESS_QUEUE_RECORDS) {
+            return None;
+        }
+        if !reserve_capacity(
+            &PROCESS_QUEUE_BYTES,
+            reserved_bytes,
+            MAX_PROCESS_QUEUE_BYTES,
+        ) {
+            PROCESS_QUEUE_RECORDS.fetch_sub(records, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self {
+            records,
+            bytes: reserved_bytes,
+            epoch: crate::resource::epoch(),
+        })
+    }
+}
+
+/// fork 子进程重置队列容量预算.
+///
+/// 参数：无；返回值：无.
+/// 子进程没有继承的 writer；清零计数器后，继承 permit 因 epoch 不匹配而不再减计数.
+/// 必须在 `resource::reset_after_fork` 之后调用，保证 epoch 已切换.
+pub(crate) fn reset_process_queue_after_fork() {
+    PROCESS_QUEUE_RECORDS.store(0, Ordering::Release);
+    PROCESS_QUEUE_BYTES.store(0, Ordering::Release);
+}
+
+impl Drop for ProcessQueuePermit {
+    /// 归还队列容量；参数/返回值：无.
+    fn drop(&mut self) {
+        if self.epoch != crate::resource::epoch() {
+            return;
+        }
+        PROCESS_QUEUE_RECORDS.fetch_sub(self.records, Ordering::AcqRel);
+        PROCESS_QUEUE_BYTES.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// 原子预留容量.
+///
+/// 参数：`counter` 是已用容量；`amount` 是本次请求；`limit` 是硬上限.
+/// 返回值：成功 true；不足 false，且不改变 counter.
+fn reserve_capacity(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
+    loop {
+        let current = counter.load(Ordering::Acquire);
+        if amount > limit.saturating_sub(current) {
+            return false;
+        }
+        if counter
+            .compare_exchange_weak(
+                current,
+                current + amount,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return true;
+        }
     }
 }
 
@@ -1240,6 +1704,11 @@ pub struct LoggerSnapshot {
     pub sinks: Vec<SinkStat>,
 }
 
+/// 待关闭 sink 暂存表上限.
+///
+/// 正常一次最多移除很少几个 sink；上限只防御 writer 长时间无进展时暂存表无界增长.
+const PENDING_CLOSE_MAX: usize = 256;
+
 /// logger 的共享状态.
 ///
 /// 生命周期：`Logger` 持有 `Arc<Shared>` 和 `Sender`；writer 线程持有 `Arc<Shared>` 和`Receiver`.
@@ -1291,12 +1760,25 @@ struct Shared {
     max_queued_bytes: usize,
     /// 当前已预留的记录+字节预算.
     queue_budget: QueueBudget,
+    /// 进程级队列容量租约；writer 退出时主动归还，即使外部仍持有 Logger 句柄.
+    process_queue_permit: Mutex<Option<ProcessQueuePermit>>,
+    /// 所属 service 的文件描述符预算.
+    ///
+    /// 与 service 入口共享同一个 `Arc`；writer 异常超时、入口已 drop 时，budget 仍由存活的 writer
+    /// 持有，直到真正没有写者才归还.若只挂在入口上，超时关停会提前释放 fd 预算，其他 service 可能
+    /// 在旧 writer 仍在写文件时超额打开新文件.
+    _file_permit: Option<Arc<FilePermit>>,
     /// writer 回收的空批次向量；只存 `Vec` 容量，不持有记录.
     batch_pool: Arc<BatchPool>,
     /// 可选限流器；`None` 表示不限流.
     rate_limit: Option<RateLimitState>,
     /// sink 表；读路径无锁，写路径在 `sinks_lock` 下 RCU 发布.
     sinks: ArcSwap<Vec<SinkConfig>>,
+    /// 队列满时暂存的“待关闭 sink”配置.
+    ///
+    /// `CloseSink` 控制消息投不进满队列，而调用线程直接 close 会与仍在途的 writer 批次竞争；
+    /// 由 writer 在下一轮消费前统一关闭.容量有上限，异常情况下退化为调用线程直接关闭.
+    pending_close: Mutex<Vec<SinkConfig>>,
     /// 按级别统计的成功入队数.
     emitted: [Counter; 5],
     /// 总丢弃.
@@ -1354,6 +1836,36 @@ impl Shared {
         }
     }
 
+    /// 暂存一个因队列满而未能投递的待关闭 sink.
+    ///
+    /// 参数：`config` 是被移除的 sink 配置；返回值：无.
+    /// writer 在下一轮消费前统一关闭，避免调用线程与在途批次竞争.暂存表满时直接关闭作为
+    /// 最后手段：`FileSink::close` 幂等且写入会自动重开，资源泄漏比一次竞争更不可接受.
+    fn queue_pending_close(&self, config: SinkConfig) {
+        let mut pending = self
+            .pending_close
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending.len() >= PENDING_CLOSE_MAX {
+            drop(pending);
+            close_removed_sink(self, &config);
+            return;
+        }
+        pending.push(config);
+    }
+
+    /// 取走全部待关闭 sink.
+    ///
+    /// 参数：无；返回值：按暂存顺序排列的配置；调用方负责 close.
+    fn take_pending_close(&self) -> Vec<SinkConfig> {
+        std::mem::take(
+            &mut *self
+                .pending_close
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     /// 查询限流是否允许当前记录.
     ///
     /// 参数：无.
@@ -1399,8 +1911,9 @@ impl Shared {
     /// 在 `Overflow::Block` 下等待记录+字节预算.
     ///
     /// 参数：`count`/`bytes` 是需要的预算；`timeout` 是总等待预算.
-    /// 返回值：成功预留为 true；超时或请求本身超过上限为 false.
+    /// 返回值：成功预留为 true；超时、开始关停或请求本身超过上限为 false.
     /// 只在慢路径做有界睡眠轮询，避免给正常入队加锁/条件变量成本.
+    /// 每轮检查 `closed`：关停开始后队列不会再释放可用容量，继续等待只会拖住业务线程.
     fn reserve_records_blocking(&self, count: usize, bytes: usize, timeout: Duration) -> bool {
         if self.reserve_records(count, bytes) {
             return true;
@@ -1408,8 +1921,11 @@ impl Shared {
         if count > self.queue_capacity || bytes > self.max_queued_bytes {
             return false;
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         loop {
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return false;
@@ -1427,6 +1943,20 @@ impl Shared {
     /// 必须在 writer 处理完批次或发送失败后调用，否则预算会泄漏.
     fn release_records(&self, count: usize, bytes: usize) {
         self.queue_budget.release(count, bytes);
+    }
+
+    /// writer 退出时归还进程级队列容量租约.
+    ///
+    /// 参数：无；返回值：无.
+    /// 外部 Logger 句柄可能晚于 writer 释放；容量预算不应随句柄延迟归还，否则已关闭 service 会长期
+    /// 占用全局队列配额.
+    fn release_process_queue_permit(&self) {
+        let permit = self
+            .process_queue_permit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(permit);
     }
 
     /// 取出一个可复用的空批次向量.
@@ -1551,9 +2081,15 @@ pub enum BuildError {
     /// 分片配置非法（0 或超过 [`MAX_SHARDS`]）.
     #[error("invalid sharding: {0}")]
     InvalidSharding(String),
+    /// 满队列策略非法（例如 `Overflow::Block` 等待超过 [`MAX_BLOCK_WAIT`]）.
+    #[error("invalid overflow policy: {0}")]
+    InvalidOverflow(String),
     /// writer 线程创建失败（资源耗尽等）.
     #[error("cannot start writer thread: {0}")]
     Spawn(String),
+    /// 进程级资源预算不足.
+    #[error("process resource limit reached: {0}")]
+    ResourceLimit(String),
 }
 
 /// 核心 logger 构造器.
@@ -1573,6 +2109,8 @@ pub struct LoggerBuilder {
     #[cfg(test)]
     sinks: Vec<SinkConfig>,
     shards: usize,
+    /// service 级文件描述符预算；每个 shard 的 `Shared` 各持一个引用.
+    file_permit: Option<Arc<FilePermit>>,
 }
 
 impl LoggerBuilder {
@@ -1595,6 +2133,7 @@ impl LoggerBuilder {
             #[cfg(test)]
             sinks: Vec::new(),
             shards: 1,
+            file_permit: None,
         }
     }
 
@@ -1678,6 +2217,17 @@ impl LoggerBuilder {
         self
     }
 
+    /// 绑定 service 级文件描述符预算.
+    ///
+    /// 参数：`permit` 是 router 已获取的预算；返回值：链式自身.
+    /// 只由 router 内部调用；所有 shard 共享同一个 `Arc`，只要 writer 仍可能写文件，预算就不会
+    /// 提前归还.
+    #[must_use]
+    pub(crate) fn process_file_permit(mut self, permit: Option<Arc<FilePermit>>) -> Self {
+        self.file_permit = permit;
+        self
+    }
+
     /// 测试专用：用同一组 sink 构建 logger.
     ///
     /// 参数：`self` 是已完成配置的构造器.
@@ -1702,6 +2252,7 @@ impl LoggerBuilder {
             )));
         }
         self.validate_sharding()?;
+        self.validate_overflow()?;
         if self.sinks.is_empty() {
             return Err(BuildError::NoSink);
         }
@@ -1741,6 +2292,7 @@ impl LoggerBuilder {
             )));
         }
         self.validate_sharding()?;
+        self.validate_overflow()?;
         if shard_sinks.len() != self.shards {
             return Err(BuildError::InvalidSharding(format!(
                 "expected {} shard sink sets, got {}",
@@ -1825,6 +2377,24 @@ impl LoggerBuilder {
         Ok(())
     }
 
+    /// 校验满队列策略.
+    ///
+    /// 参数：无.
+    /// 返回值：`Overflow::Block` 的等待不超过 [`MAX_BLOCK_WAIT`] 时为 `Ok(())`.
+    /// 阻塞上限在构建期强制，避免运行期出现无界等待；`Drop` 与零等待 `Block` 均合法.
+    fn validate_overflow(&self) -> Result<(), BuildError> {
+        if let Overflow::Block(timeout) = self.overflow {
+            if timeout > MAX_BLOCK_WAIT {
+                return Err(BuildError::InvalidOverflow(format!(
+                    "overflow block timeout {}ms exceeds limit {}ms",
+                    timeout.as_millis(),
+                    MAX_BLOCK_WAIT.as_millis()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// 构建单个 shard 的 core logger.
     ///
     /// 参数：`sinks` 是该 shard 的 sink 配置；`queue_size`/`queue_bytes` 是该 shard 的队列预算；
@@ -1841,6 +2411,12 @@ impl LoggerBuilder {
         group_id: u64,
     ) -> Result<CoreLogger, BuildError> {
         let (tx, rx) = bounded::<Msg>(queue_size);
+        let process_queue_permit = ProcessQueuePermit::try_acquire(queue_size, queue_bytes)
+            .ok_or_else(|| {
+                BuildError::ResourceLimit(
+                    "process queue capacity limit reached; close unused services".to_string(),
+                )
+            })?;
         let shared = Arc::new(Shared {
             id: group_id,
             name: Arc::from(self.name.as_str()),
@@ -1859,9 +2435,12 @@ impl LoggerBuilder {
             queue_capacity: queue_size,
             max_queued_bytes: queue_bytes,
             queue_budget: QueueBudget::new(),
+            process_queue_permit: Mutex::new(Some(process_queue_permit)),
+            _file_permit: self.file_permit.clone(),
             batch_pool: Arc::new(BatchPool::default()),
             rate_limit: rate_limit.map(RateLimitState::new),
             sinks: ArcSwap::from_pointee(sinks),
+            pending_close: Mutex::new(Vec::new()),
             emitted: std::array::from_fn(|_| Counter::new()),
             dropped: Counter::new(),
             dropped_pre: Counter::new(),
@@ -1877,10 +2456,18 @@ impl LoggerBuilder {
         } else {
             format!("flare-{}-{shard}", shared.name)
         };
+        let writer_permit = WriterPermit::try_acquire().ok_or_else(|| {
+            BuildError::ResourceLimit(
+                "process writer thread limit reached; close unused services".to_string(),
+            )
+        })?;
         thread::Builder::new()
             .name(thread_name)
             .stack_size(1 << 20)
-            .spawn(move || run_worker(worker_shared, rx))
+            .spawn(move || {
+                let _writer_permit = writer_permit;
+                run_worker(worker_shared, rx)
+            })
             .map_err(|error| BuildError::Spawn(error.to_string()))?;
         Ok(CoreLogger { shared, tx })
     }
@@ -1904,6 +2491,46 @@ fn validate_sink_list(sinks: &[SinkConfig]) -> Result<(), BuildError> {
         }
     }
     Ok(())
+}
+
+/// 入队预算租约（借用式）.
+///
+/// 字段：`shared` 是预算所有者；`records`/`bytes` 是已预留量；`armed` 表示 Drop 是否需要归还.
+/// 预留成功后创建，Drop 时归还；消息成功进入 channel 后调用 [`Self::defuse`]，把归还责任交给
+/// writer 端的 `PendingBudget`. 不随消息携带 `Arc<Shared>`：每条记录一次引用计数会在多线程
+/// 生产时反复争用同一个缓存行，抵消分片带来的扩展性.
+struct QueueLease<'a> {
+    shared: &'a Shared,
+    records: usize,
+    bytes: usize,
+    armed: bool,
+}
+
+impl<'a> QueueLease<'a> {
+    /// 创建已武装的租约；参数 `shared` 是预算所有者，`records`/`bytes` 是预留量.
+    fn new(shared: &'a Shared, records: usize, bytes: usize) -> Self {
+        Self {
+            shared,
+            records,
+            bytes,
+            armed: true,
+        }
+    }
+
+    /// 放弃归还责任；参数/返回值：无.
+    /// 只允许在消息成功入队后调用，否则预算会泄漏.
+    fn defuse(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for QueueLease<'_> {
+    /// 未转交的预算在离开作用域时归还；参数/返回值：无.
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.release_records(self.records, self.bytes);
+        }
+    }
 }
 
 /// 有界队列 logger 的单分片实现.
@@ -1951,6 +2578,15 @@ impl CoreLogger {
         self.shared.drop_before_enqueue(DropReason::Reentrant, 1);
     }
 
+    /// 记录一次 layer 采集阶段判定的超大事件丢弃.
+    ///
+    /// 参数：无；返回值：无.
+    /// layer 在构造 Record 前就因字节超限丢弃事件；仍计入引擎 `DropReason::Oversize`，
+    /// 让 `dropped = pre + post` 与按原因拆分保持可对账.
+    pub(crate) fn count_oversized(&self) {
+        self.shared.drop_before_enqueue(DropReason::Oversize, 1);
+    }
+
     /// 判断某级别当前是否会被接受.
     ///
     /// 参数：`level` 是候选级别；返回值：`level >= 阈值 && 未关停`.
@@ -1973,6 +2609,15 @@ impl CoreLogger {
     /// 返回值：`alive` 原子位；writer 完成收尾后为 false.
     pub fn alive(&self) -> bool {
         self.shared.alive.load(Ordering::Acquire)
+    }
+
+    /// writer 是否已经完成收尾或永远不可能再写.
+    ///
+    /// 参数：无.
+    /// 返回值：`stopped` 已置位或 `alive` 为 false 时为 true.
+    /// 用于实例锁释放：只有 writer 不再可能写文件时，其他进程才可以接管同一路径.
+    pub fn is_stopped(&self) -> bool {
+        self.shared.stopped.load(Ordering::Acquire) || !self.shared.alive.load(Ordering::Acquire)
     }
 
     /// 返回 channel 中当前消息数.
@@ -2064,7 +2709,7 @@ impl CoreLogger {
             self.shared.drop_before_enqueue(DropReason::Format, lines);
             return 0;
         }
-        if is_writer_for(self.shared.id) {
+        if is_writer_thread() {
             self.shared
                 .drop_before_enqueue(DropReason::Reentrant, lines);
             return 0;
@@ -2083,9 +2728,12 @@ impl CoreLogger {
         };
         if !reserved {
             self.shared.end_produce();
-            self.shared.drop_before_enqueue(DropReason::Overload, lines);
+            self.shared
+                .drop_before_enqueue(self.wait_failure_reason(), lines);
             return 0;
         }
+        let deadline = block_deadline(reserve_started, overflow);
+        let mut lease = QueueLease::new(&self.shared, lines, cost);
         let message = Msg::PreformattedBlock {
             level,
             block,
@@ -2098,31 +2746,82 @@ impl CoreLogger {
                 Err(TrySendError::Full(_)) => Err(SendFailure::Overload),
                 Err(TrySendError::Disconnected(_)) => Err(SendFailure::Dead),
             },
-            Overflow::Block(timeout) => {
-                let remaining = timeout.saturating_sub(reserve_started.elapsed());
-                match self.tx.send_timeout(message, remaining) {
-                    Ok(()) => Ok(()),
-                    Err(SendTimeoutError::Timeout(_)) => Err(SendFailure::Overload),
-                    Err(SendTimeoutError::Disconnected(_)) => Err(SendFailure::Dead),
-                }
-            }
+            Overflow::Block(_) => self
+                .send_blocking(message, deadline)
+                .map_err(|(failure, _)| failure),
         };
         self.shared.end_produce();
         match sent {
             Ok(()) => {
+                lease.defuse();
                 self.shared.emitted[level.index()].add(lines as u64);
                 lines
             }
             Err(SendFailure::Overload) => {
-                self.shared.release_records(lines, cost);
                 self.shared.drop_before_enqueue(DropReason::Overload, lines);
                 0
             }
             Err(SendFailure::Dead) => {
-                self.shared.release_records(lines, cost);
-                self.shared
-                    .drop_before_enqueue(DropReason::WorkerDead, lines);
+                self.shared.drop_before_enqueue(self.dead_reason(), lines);
                 0
+            }
+        }
+    }
+
+    /// 入队等待失败时的丢弃原因.
+    ///
+    /// 参数：无.
+    /// 返回值：已开始关停时为 `Shutdown`，否则为 `Overload`.
+    /// 等待期间关停会让预算永久不可用；继续按 `Overload` 记账会误导容量规划.
+    fn wait_failure_reason(&self) -> DropReason {
+        if self.shared.closed.load(Ordering::Acquire) {
+            DropReason::Shutdown
+        } else {
+            DropReason::Overload
+        }
+    }
+
+    /// channel 发送失败时的丢弃原因.
+    ///
+    /// 参数：无.
+    /// 返回值：已开始关停时为 `Shutdown`，否则为 `WorkerDead`.
+    /// writer 主动关停与意外死亡需要区分，前者是预期行为.
+    fn dead_reason(&self) -> DropReason {
+        if self.shared.closed.load(Ordering::Acquire) {
+            DropReason::Shutdown
+        } else {
+            DropReason::WorkerDead
+        }
+    }
+
+    /// 在截止时刻前反复尝试发送，并在关停时立即放弃.
+    ///
+    /// 参数：`message` 是待发送消息；`deadline` 是本次入队共享的截止时刻.
+    /// 返回值：成功为 `Ok(())`；失败返回失败分类和未发送的消息，供调用方回收批量向量.
+    /// 使用 1ms 粒度轮询而不是 `send_timeout`：crossbeam 的阻塞发送无法感知 `closed`，
+    /// 关停时可能让业务线程一直等到满额超时.
+    ///
+    /// 失败时按值返回消息而不是装箱：该路径只在关停/超时时发生，且往往已经处于内存或
+    /// 队列压力下，额外一次堆分配没有收益.
+    #[allow(clippy::result_large_err)]
+    fn send_blocking(&self, mut message: Msg, deadline: Instant) -> Result<(), (SendFailure, Msg)> {
+        loop {
+            if self.shared.closed.load(Ordering::Acquire) {
+                return Err((SendFailure::Dead, message));
+            }
+            let remaining = remaining(deadline);
+            if remaining.is_zero() {
+                return Err((SendFailure::Overload, message));
+            }
+            match self.tx.try_send(message) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(returned)) => {
+                    message = returned;
+                    thread::sleep(remaining.min(Duration::from_millis(1)));
+                }
+                Err(TrySendError::Disconnected(returned)) => {
+                    return Err((SendFailure::Dead, returned));
+                }
             }
         }
     }
@@ -2151,9 +2850,9 @@ impl CoreLogger {
             self.shared.drop_before_enqueue(DropReason::Format, 1);
             return false;
         }
-        if is_writer_for(self.shared.id) {
-            // sink 在 writer 内回写同一个 logger.入队只在队列未满时安全；一旦满，
-            // writer 会等待自己.直接丢弃并计入 reentrant.
+        if is_writer_thread() {
+            // 任意 Flare writer 内再入队都可能通过 sink 回调形成跨 logger 等待环；
+            // 统一按 reentrant 丢弃，不做跨 logger 死锁检测.
             self.shared.drop_before_enqueue(DropReason::Reentrant, 1);
             return false;
         }
@@ -2170,13 +2869,17 @@ impl CoreLogger {
         };
         if !reserved {
             self.shared.end_produce();
-            self.shared.drop_before_enqueue(DropReason::Overload, 1);
+            self.shared
+                .drop_before_enqueue(self.wait_failure_reason(), 1);
             return false;
         }
+        let deadline = block_deadline(reserve_started, overflow);
+        let mut lease = QueueLease::new(&self.shared, 1, cost);
         let level = record.level;
         let accepted = match overflow {
             Overflow::Drop => match self.tx.try_send(Msg::Record { record, cost }) {
                 Ok(()) => {
+                    lease.defuse();
                     self.shared.record_emitted(level);
                     true
                 }
@@ -2185,34 +2888,28 @@ impl CoreLogger {
                     false
                 }
                 Err(TrySendError::Disconnected(_)) => {
-                    self.shared.drop_before_enqueue(DropReason::WorkerDead, 1);
+                    self.shared.drop_before_enqueue(self.dead_reason(), 1);
                     false
                 }
             },
-            Overflow::Block(timeout) => {
-                let remaining = timeout.saturating_sub(reserve_started.elapsed());
-                match self
-                    .tx
-                    .send_timeout(Msg::Record { record, cost }, remaining)
-                {
+            Overflow::Block(_) => {
+                match self.send_blocking(Msg::Record { record, cost }, deadline) {
                     Ok(()) => {
+                        lease.defuse();
                         self.shared.record_emitted(level);
                         true
                     }
-                    Err(SendTimeoutError::Timeout(_)) => {
+                    Err((SendFailure::Overload, _)) => {
                         self.shared.drop_before_enqueue(DropReason::Overload, 1);
                         false
                     }
-                    Err(SendTimeoutError::Disconnected(_)) => {
-                        self.shared.drop_before_enqueue(DropReason::WorkerDead, 1);
+                    Err((SendFailure::Dead, _)) => {
+                        self.shared.drop_before_enqueue(self.dead_reason(), 1);
                         false
                     }
                 }
             }
         };
-        if !accepted {
-            self.shared.release_records(1, cost);
-        }
         self.shared.end_produce();
         accepted
     }
@@ -2264,12 +2961,14 @@ impl CoreLogger {
             && batch.bytes <= BATCH_BYTES_MAX
             && batch.min_level.is_some_and(|min_level| min_level >= level)
             && batch.max_cost <= MAX_RECORD_BYTES
+            && (!self.shared.json_lines || batch.all_json)
         {
             let bytes = batch.bytes;
             let records = std::mem::take(&mut batch.records);
             batch.bytes = 0;
             batch.min_level = None;
             batch.max_cost = 0;
+            batch.all_json = true;
             return self.enqueue_batch_with_overflow(records, bytes, overflow);
         }
 
@@ -2411,7 +3110,7 @@ impl CoreLogger {
         if count == 0 {
             return 0;
         }
-        if is_writer_for(self.shared.id) {
+        if is_writer_thread() {
             self.shared
                 .drop_before_enqueue(DropReason::Reentrant, count);
             self.shared.recycle_batch(batch);
@@ -2429,10 +3128,13 @@ impl CoreLogger {
         };
         if !reserved {
             self.shared.end_produce();
-            self.shared.drop_before_enqueue(DropReason::Overload, count);
+            self.shared
+                .drop_before_enqueue(self.wait_failure_reason(), count);
             self.shared.recycle_batch(batch);
             return 0;
         }
+        let deadline = block_deadline(reserve_started, overflow);
+        let mut lease = QueueLease::new(&self.shared, count, cost);
         let mut levels = [0u64; 5];
         for record in &batch {
             levels[record.level.index()] += 1;
@@ -2453,24 +3155,18 @@ impl CoreLogger {
                     Err(SendFailure::Dead)
                 }
             },
-            Overflow::Block(timeout) => {
-                let remaining = timeout.saturating_sub(reserve_started.elapsed());
-                match self.tx.send_timeout(message, remaining) {
-                    Ok(()) => Ok(()),
-                    Err(SendTimeoutError::Timeout(message)) => {
-                        self.recycle_batch_message(message);
-                        Err(SendFailure::Overload)
-                    }
-                    Err(SendTimeoutError::Disconnected(message)) => {
-                        self.recycle_batch_message(message);
-                        Err(SendFailure::Dead)
-                    }
+            Overflow::Block(_) => match self.send_blocking(message, deadline) {
+                Ok(()) => Ok(()),
+                Err((failure, message)) => {
+                    self.recycle_batch_message(message);
+                    Err(failure)
                 }
-            }
+            },
         };
         self.shared.end_produce();
         match sent {
             Ok(()) => {
+                lease.defuse();
                 for (index, value) in levels.into_iter().enumerate() {
                     if value > 0 {
                         self.shared.emitted[index].add(value);
@@ -2479,14 +3175,11 @@ impl CoreLogger {
                 count
             }
             Err(SendFailure::Overload) => {
-                self.shared.release_records(count, cost);
                 self.shared.drop_before_enqueue(DropReason::Overload, count);
                 0
             }
             Err(SendFailure::Dead) => {
-                self.shared.release_records(count, cost);
-                self.shared
-                    .drop_before_enqueue(DropReason::WorkerDead, count);
+                self.shared.drop_before_enqueue(self.dead_reason(), count);
                 0
             }
         }
@@ -2508,7 +3201,8 @@ impl CoreLogger {
     /// 参数：无.
     /// 返回值：无.
     /// 子进程不存在 writer 线程；调用 flush/close 会重复父进程缓冲数据，因此这里只设置终止状态并让
-    /// sink 关闭 fd 而不写出.
+    /// sink 关闭 fd 而不写出.待关闭表里的 sink 也必须处理：它们可能持有父进程缓冲区，
+    /// 之后由 `Drop` 写出同样会重复数据.
     pub fn discard_after_fork(&self) {
         self.shared.closed.store(true, Ordering::Release);
         self.shared.stop_requested.store(true, Ordering::Release);
@@ -2517,6 +3211,9 @@ impl CoreLogger {
         // 子进程没有自己的待处理记录；flush/close 都是空操作.
         self.shared.finished_ok.store(true, Ordering::Release);
         for config in self.shared.sinks.load_full().iter() {
+            config.sink.discard_after_fork();
+        }
+        for config in self.shared.take_pending_close() {
             config.sink.discard_after_fork();
         }
     }
@@ -2531,7 +3228,7 @@ impl CoreLogger {
     /// 返回值：true 表示 Flush 消息已入队且 writer 在 deadline 内回 ack；false 表示超时/关停 writer
     /// 已死/调用线程是自己的 writer.
     pub fn flush(&self, timeout: Duration) -> bool {
-        if is_writer_for(self.shared.id) {
+        if is_writer_thread() {
             return false;
         }
         if self.shared.stopped.load(Ordering::Acquire) {
@@ -2558,7 +3255,7 @@ impl CoreLogger {
     /// 设计原因：外部 logrotate 后需要关闭旧 fd 再打开新路径，该操作必须由 writer 串行执行，避免与
     /// 在途批次并发.
     pub fn reopen(&self, timeout: Duration) -> bool {
-        if is_writer_for(self.shared.id)
+        if is_writer_thread()
             || self.shared.closed.load(Ordering::Acquire)
             || !self.shared.alive.load(Ordering::Acquire)
         {
@@ -2583,7 +3280,7 @@ impl CoreLogger {
     /// 表示 flush/close 真正失败.
     /// 设计原因：只返回 bool 无法区分“writer 太忙”和“sink 出错”，运维需要不同处置.
     pub fn close_with_report(&self, timeout: Duration) -> CloseReport {
-        if is_writer_for(self.shared.id) {
+        if is_writer_thread() {
             return CloseReport::from_ok(false);
         }
         let _guard = self
@@ -2653,7 +3350,7 @@ impl CoreLogger {
     /// 构造期的 `LoggerBuilder` 已拒绝重名；运行期必须保持同样约束，否则统计/健康/排障会出现两个同
     /// 名 sink.
     pub fn try_add_sink(&self, config: SinkConfig) -> bool {
-        if is_writer_for(self.shared.id) {
+        if is_writer_thread() {
             // 与 flush/close 一致：writer 线程里不能再改 sink 表，否则可能在写 sink 的
             // 同时 close/替换它，甚至对不可重入的 Mutex 自死锁.
             return false;
@@ -2712,7 +3409,7 @@ impl CoreLogger {
     /// 实现持有 `stop_lock → sinks_lock`，与 close/并发替换串行化；校验重名和空区间，发布用 ArcSwap
     /// 保证读路径无锁.
     fn replace_sinks(&self, sinks: Vec<SinkConfig>) -> bool {
-        if is_writer_for(self.shared.id) {
+        if is_writer_thread() {
             return false;
         }
         let _stop_guard = self
@@ -2755,7 +3452,7 @@ impl CoreLogger {
     /// 返回值：是否移除了该项.
     /// 只用于事务回滚，不 close sink；新 sink 仍由调用方持有，writer 可能已见过它并完成当前批次.
     pub(crate) fn rollback_added_sink(&self, name: &str) -> bool {
-        if is_writer_for(self.shared.id) {
+        if is_writer_thread() {
             return false;
         }
         let _stop_guard = self
@@ -2812,9 +3509,8 @@ impl CoreLogger {
     ///
     /// 参数：`previous` 是替换前的表.
     /// 返回值：无.
-    /// 交给 writer 在当前批次之后 close；
-    /// 队列满且 writer 仍存活时跳过，资源由调用方/后续 flush 处理.
-    /// writer 已退出时调用线程直接 close 是安全的.
+    /// 优先交给 writer 在当前批次之后 close；队列满时暂存到 `pending_close`，由 writer
+    /// 下一轮统一关闭，不再静默跳过. writer 已退出时调用线程直接关闭是安全的.
     pub(crate) fn close_removed_sinks(&self, previous: &[SinkConfig]) {
         let current = self.shared.sinks.load_full();
         for old in previous {
@@ -2824,13 +3520,17 @@ impl CoreLogger {
             {
                 continue;
             }
-            if self
-                .tx
-                .try_send(Msg::CloseSink(Arc::clone(&old.sink)))
-                .is_err()
-                && !self.shared.alive.load(Ordering::Acquire)
-            {
-                let _ = old.sink.close();
+            if self.tx.try_send(Msg::CloseSink(old.clone())).is_ok() {
+                continue;
+            }
+            if self.shared.alive.load(Ordering::Acquire) {
+                self.shared.queue_pending_close(old.clone());
+                // 入队与 writer 退出存在窗口：若 writer 刚好收尾，由这里兜底关闭.
+                if !self.shared.alive.load(Ordering::Acquire) {
+                    worker::close_pending_sinks(&self.shared);
+                }
+            } else {
+                close_removed_sink(&self.shared, old);
             }
         }
     }
@@ -2927,15 +3627,14 @@ impl Logger {
         }
     }
 
-    /// 当前线程是否是本 logger 任一 shard 的 writer.
+    /// 当前线程是否是任意 Flare writer.
     ///
     /// 参数：无；返回值：writer 线程内为 true.
-    /// 所有 shard 共享 group id；在拿 `sink_ops` 前检查，避免 writer 内 sink 回调改表时与关停互等.
+    /// 规则是全局的：writer 内任何 Flare 控制操作都可能通过 sink 回调形成跨 logger 等待环，
+    /// 因此这里不再只识别本 logger 的 writer.
     #[inline]
     fn is_writer_thread(&self) -> bool {
-        self.cores
-            .first()
-            .is_some_and(|core| is_writer_for(core.shared.id))
+        crate::engine::runtime::is_writer_thread()
     }
 
     /// 返回 shard 数量.
@@ -2985,6 +3684,14 @@ impl Logger {
         self.current().count_reentrant();
     }
 
+    /// 记录一次 layer 采集阶段判定的超大事件丢弃.
+    ///
+    /// 参数：无；返回值：无.
+    /// 计到当前线程对应 shard，与引擎入队时的 `Oversize` 计数口径一致.
+    pub(crate) fn count_oversized(&self) {
+        self.current().count_oversized();
+    }
+
     /// 判断某级别当前是否会被接受.
     ///
     /// 参数：`level` 是候选级别；返回值：级别达到阈值且未关停.
@@ -3005,6 +3712,15 @@ impl Logger {
     /// 用于实例锁释放：必须等所有 writer 退出后才允许其他进程写同一路径.
     pub fn alive(&self) -> bool {
         self.cores.iter().any(|core| core.alive())
+    }
+
+    /// 是否所有 shard 的 writer 都已退出或已完成关停.
+    ///
+    /// 参数：无.
+    /// 返回值：全部 shard 的 `is_stopped` 为 true 时返回 true.
+    /// 实例锁只应在该条件为 true 后释放.
+    pub fn is_stopped(&self) -> bool {
+        self.cores.iter().all(|core| core.is_stopped())
     }
 
     /// 返回 channel 中当前消息数.
@@ -3259,7 +3975,8 @@ impl Logger {
 
     /// 读取聚合健康快照.
     ///
-    /// 参数：无；返回值：所有 shard 的计数和 sink 统计求和；`sinks` 按名字合并.
+    /// 参数：无；返回值：所有 shard 的计数和 sink 统计求和；共享同一 `SinkConfig` 的 sink
+    /// 只计一次，同名但独立配置的 sink 正常求和.
     pub fn snapshot(&self) -> LoggerSnapshot {
         if self.cores.len() == 1 {
             return self.cores[0].snapshot();
@@ -3278,7 +3995,8 @@ impl Logger {
 ///
 /// 参数：`into` 是累计快照；`from` 是下一个 shard 的快照.
 /// 返回值：无.
-/// 计数按记录语义相加；同名 sink 的 writes/errors 等相加，`compression_jobs` 求和.
+/// 计数按记录语义相加；同名且同统计身份的 sink 只计一次（同一组共享计数原子被多个 shard
+/// 快照），同名不同身份的正常求和.
 fn merge_snapshot(into: &mut LoggerSnapshot, from: LoggerSnapshot) {
     into.queue_capacity = into.queue_capacity.saturating_add(from.queue_capacity);
     into.queue_byte_capacity = into
@@ -3303,10 +4021,27 @@ fn merge_snapshot(into: &mut LoggerSnapshot, from: LoggerSnapshot) {
     into.write_errors = into.write_errors.saturating_add(from.write_errors);
     into.sink_panics = into.sink_panics.saturating_add(from.sink_panics);
     into.drop_reasons.merge(&from.drop_reasons);
-    for sink in from.sinks {
+    for mut sink in from.sinks {
+        // 同一个 SinkConfig 的克隆在所有 shard 间共享同一组计数原子与错误环：
+        // 每个 shard 的快照读到的是同一份数值，重复相加会按 shard 数放大.
+        // 因此先按统计身份匹配；命中说明已经计入过一次，直接跳过.
+        if into
+            .sinks
+            .iter()
+            .any(|item| item.name == sink.name && item.stats_id == sink.stats_id)
+        {
+            continue;
+        }
         if let Some(existing) = into.sinks.iter_mut().find(|item| item.name == sink.name) {
+            // 名字相同但统计身份不同：两个独立配置，计数真实独立，正常求和.
+            // 错误观测不做 sequence 去重——不同错误环的序号空间彼此无关.
+            existing.attempted = existing.attempted.saturating_add(sink.attempted);
             existing.writes = existing.writes.saturating_add(sink.writes);
+            existing.delivered = existing.delivered.saturating_add(sink.delivered);
+            existing.failed = existing.failed.saturating_add(sink.failed);
+            existing.panicked = existing.panicked.saturating_add(sink.panicked);
             existing.errors = existing.errors.saturating_add(sink.errors);
+            existing.panic_calls = existing.panic_calls.saturating_add(sink.panic_calls);
             existing.panics = existing.panics.saturating_add(sink.panics);
             existing.rollovers = existing.rollovers.saturating_add(sink.rollovers);
             existing.rollover_errors = existing
@@ -3316,6 +4051,13 @@ fn merge_snapshot(into: &mut LoggerSnapshot, from: LoggerSnapshot) {
             existing.compression_jobs = existing
                 .compression_jobs
                 .saturating_add(sink.compression_jobs);
+            existing.rotation_degraded |= sink.rotation_degraded;
+            existing.recent_errors.append(&mut sink.recent_errors);
+            existing.recent_errors.sort_by_key(|error| error.sequence);
+            if existing.recent_errors.len() > ERROR_OBSERVATION_MAX {
+                let excess = existing.recent_errors.len() - ERROR_OBSERVATION_MAX;
+                existing.recent_errors.drain(..excess);
+            }
         } else {
             into.sinks.push(sink);
         }
@@ -3393,6 +4135,60 @@ mod tests {
                     .wait(released)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
+            Ok(())
+        }
+    }
+
+    /// 记录 `discard_after_fork` 调用次数的 sink.
+    ///
+    /// 字段：`discards` 是调用计数；用于验证 fork 清理覆盖当前表与待关闭表.
+    struct DiscardTrackSink {
+        discards: Arc<AtomicUsize>,
+    }
+
+    impl Sink for DiscardTrackSink {
+        /// 写记录不做任何事；参数 `_record`，返回 Ok.
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        /// 记录一次 fork 清理；参数/返回值：无.
+        fn discard_after_fork(&self) {
+            self.discards.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// 记录 close 调用次数的测试 sink.
+    ///
+    /// 字段：`closes` 是调用计数；用于验证 `CloseSink` 与“重新加入同一配置”的竞态.
+    struct CloseCountSink {
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl Sink for CloseCountSink {
+        /// 写记录不做任何事；参数 `_record`，返回 Ok.
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        /// 记录一次 close；参数/返回值：无.
+        fn close(&self) -> Result<(), SinkError> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// 在 writer 线程内执行回调的 sink，用于验证跨 logger 重入规则.
+    ///
+    /// 字段：`callback` 在 `write` 内执行；结果由回调自行记录.
+    struct CallbackSink {
+        callback: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Sink for CallbackSink {
+        /// 执行回调后返回 Ok；参数 `_record`.
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            (self.callback)();
             Ok(())
         }
     }
@@ -3511,6 +4307,39 @@ mod tests {
         assert_eq!(snapshot.dropped, 1, "{snapshot:?}");
         assert_eq!(snapshot.drop_reasons.panic, 1, "{snapshot:?}");
         assert_eq!(snapshot.sink_panics, 1, "{snapshot:?}");
+        let stat = &snapshot.sinks[0];
+        assert_eq!(stat.attempted, 1, "{stat:?}");
+        assert_eq!(stat.panicked, 1, "{stat:?}");
+        assert_eq!(stat.failed, 0, "{stat:?}");
+        assert_eq!(stat.errors, 1, "{stat:?}");
+        assert_eq!(stat.panic_calls, 1, "{stat:?}");
+        assert_eq!(stat.recent_errors[0].kind, "Panic");
+    }
+
+    /// 验证失败风暴只保留有限观测且消息有界.
+    ///
+    /// 参数：无；断言：错误环最多 8 条，消息和 source 截断，序号保持递增.
+    #[test]
+    fn sink_error_observations_are_bounded_and_ordered() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let logger = build(vec![sink("fail", &writes, true, false)]);
+        for index in 0..20 {
+            assert!(logger.log(Level::Info, format!("record-{index}")));
+            assert!(logger.flush(Duration::from_secs(2)));
+        }
+        assert!(logger.close(Duration::from_secs(2)));
+        let snapshot = logger.snapshot();
+        let stat = &snapshot.sinks[0];
+        assert_eq!(stat.attempted, 20, "{stat:?}");
+        assert_eq!(stat.failed, 20, "{stat:?}");
+        assert_eq!(stat.errors, 20, "{stat:?}");
+        assert_eq!(stat.recent_errors.len(), ERROR_OBSERVATION_MAX, "{stat:?}");
+        assert!(
+            stat.recent_errors
+                .windows(2)
+                .all(|pair| { pair[0].sequence < pair[1].sequence }),
+            "{stat:?}"
+        );
     }
 
     /// 验证无匹配级别 sink 计 no_sink；参数无.
@@ -3533,6 +4362,255 @@ mod tests {
         assert_eq!(snapshot.dropped, 1, "{snapshot:?}");
         assert_eq!(snapshot.drop_reasons.no_sink, 1, "{snapshot:?}");
         assert_eq!(writes.load(Ordering::SeqCst), 0);
+    }
+
+    /// 验证 IO sink 错误保留 kind 和 source chain.
+    ///
+    /// 参数：无；断言：clone/equality 契约保留，Display 保持原文本，source 指向底层 IO 错误.
+    #[test]
+    fn sink_error_from_io_preserves_kind_and_source_chain() {
+        let error = SinkError::from(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot write",
+        ));
+        assert_eq!(error.to_string(), "cannot write");
+        assert_eq!(error.clone(), error);
+        let source = std::error::Error::source(&error).expect("io source must be retained");
+        assert_eq!(
+            source.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(source.to_string(), "cannot write");
+    }
+
+    /// 验证多 sink 失败各自记录 attempted/failed，不把批次错误只算一次.
+    ///
+    /// 参数：无；断言：两个各失败一条记录的 sink 都计 attempted=1、failed=1，而 dropped 只计一次.
+    #[test]
+    fn sink_stats_count_records_per_sink_and_retain_io_error_observation() {
+        /// 返回带 IO source 的失败 sink.
+        struct IOFailSink;
+        impl Sink for IOFailSink {
+            /// 写失败；参数 `_record`，返回 PermissionDenied.
+            fn write(&self, _record: &Record) -> Result<(), SinkError> {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk denied").into())
+            }
+        }
+        let logger = build(vec![
+            SinkConfig::new("io-a", Arc::new(IOFailSink)),
+            SinkConfig::new("io-b", Arc::new(IOFailSink)),
+        ]);
+        assert!(logger.log(Level::Info, "record"));
+        assert!(logger.close(Duration::from_secs(2)));
+        let snapshot = logger.snapshot();
+        assert_eq!(snapshot.dropped_post, 1, "{snapshot:?}");
+        for sink in &snapshot.sinks {
+            assert_eq!(sink.attempted, 1, "{sink:?}");
+            assert_eq!(sink.delivered, 0, "{sink:?}");
+            assert_eq!(sink.failed, 1, "{sink:?}");
+            assert_eq!(sink.panicked, 0, "{sink:?}");
+            assert_eq!(sink.errors, 1, "{sink:?}");
+            assert_eq!(sink.recent_errors.len(), 1, "{sink:?}");
+            let error = &sink.recent_errors[0];
+            assert_eq!(error.operation, "write_batch_all");
+            assert_eq!(error.message, "disk denied");
+            assert_eq!(error.kind, "PermissionDenied");
+            assert!(error
+                .source
+                .as_deref()
+                .is_some_and(|s| s.contains("disk denied")));
+        }
+    }
+
+    /// 验证已被重新加入的 sink 不会被迟到的 CloseSink 关闭.
+    ///
+    /// 参数：无.
+    /// 断言：当前表仍引用同一配置时，writer 处理排队的 `CloseSink` 跳过 close；正常关停仍关闭一次.
+    #[test]
+    fn queued_close_sink_is_skipped_when_config_is_still_current() {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let logger = LoggerBuilder::new("close-current")
+            .queue_size(4)
+            .add_sink(SinkConfig::new(
+                "tracked",
+                Arc::new(CloseCountSink {
+                    closes: Arc::clone(&closes),
+                }),
+            ))
+            .build()
+            .unwrap();
+        let config = logger.shared().sinks.load()[0].clone();
+        // 模拟“移除后又重新加入”：CloseSink 已在队列里，但当前表仍引用同一配置.
+        logger.cores[0]
+            .tx
+            .send(Msg::CloseSink(config))
+            .expect("enqueue CloseSink");
+
+        assert!(logger.flush(Duration::from_secs(2)));
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "close must be skipped while the sink is still current"
+        );
+        assert!(logger.close(Duration::from_secs(2)));
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    /// 验证多 shard 共享同一个 SinkConfig 时统计不被 shard 数放大.
+    ///
+    /// 参数：无.
+    /// 断言：4 个 shard 共写 60 条（`queue_size` 会按 shard 均分，这里留足容量），
+    /// 聚合快照里共享 sink 的 attempted/delivered 都是 60 而不是 240，且 sink 列表只有一项.
+    #[test]
+    fn shared_sink_stats_are_not_multiplied_by_shards() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let logger = LoggerBuilder::new("shared-stats")
+            .shards(4)
+            .queue_size(1_024)
+            .add_sink(sink("shared", &writes, false, false))
+            .build()
+            .unwrap();
+        for index in 0..60 {
+            assert!(logger.log(Level::Info, format!("record-{index}")));
+        }
+        assert!(logger.close(Duration::from_secs(5)));
+        let snapshot = logger.snapshot();
+        assert_eq!(snapshot.delivered, 60, "{snapshot:?}");
+        assert_eq!(snapshot.sinks.len(), 1, "{snapshot:?}");
+        let entry = &snapshot.sinks[0];
+        assert_eq!(entry.name, "shared");
+        assert_eq!(entry.attempted, 60, "{entry:?}");
+        assert_eq!(entry.delivered, 60, "{entry:?}");
+        assert_eq!(writes.load(Ordering::SeqCst), 60);
+    }
+
+    /// 验证队列满时 `CloseSink` 控制消息投递失败后，被移除 sink 仍会被 writer 关闭.
+    ///
+    /// 参数：无.
+    /// 断言：writer 阻塞期间一次移除两个 sink，第一条 `CloseSink` 占满容量为 1 的队列，
+    /// 第二条转入暂存表；解除阻塞后两个 sink 都恰好 close 一次.
+    #[test]
+    fn removed_sink_is_closed_after_full_queue_retry() {
+        struct CloseTrackSink {
+            closed: Arc<AtomicUsize>,
+        }
+        impl Sink for CloseTrackSink {
+            fn write(&self, _record: &Record) -> Result<(), SinkError> {
+                Ok(())
+            }
+            fn close(&self) -> Result<(), SinkError> {
+                self.closed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let blocking = SinkConfig::new(
+            "blocking",
+            Arc::new(BlockingSink {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+        );
+        let closed_a = Arc::new(AtomicUsize::new(0));
+        let closed_b = Arc::new(AtomicUsize::new(0));
+        let removed_a = SinkConfig::new(
+            "removed-a",
+            Arc::new(CloseTrackSink {
+                closed: Arc::clone(&closed_a),
+            }),
+        );
+        let removed_b = SinkConfig::new(
+            "removed-b",
+            Arc::new(CloseTrackSink {
+                closed: Arc::clone(&closed_b),
+            }),
+        );
+        let logger = LoggerBuilder::new("pending-close")
+            .queue_size(1)
+            .add_sink(blocking.clone())
+            .add_sink(removed_a)
+            .add_sink(removed_b)
+            .build()
+            .unwrap();
+
+        assert!(logger.try_log_record(Record::new(Level::Info, "first")));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entered.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "writer never entered the blocking sink"
+            );
+            std::thread::yield_now();
+        }
+        // 通道容量为 1：第一条 CloseSink 控制消息占满队列，第二条只能走暂存表.
+        assert!(logger.set_sinks_with_close_removed(vec![blocking.clone()]));
+
+        {
+            let (lock, condvar) = &*release;
+            let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *released = true;
+            condvar.notify_all();
+        }
+        assert!(logger.close(Duration::from_secs(5)));
+        assert_eq!(closed_a.load(Ordering::SeqCst), 1);
+        assert_eq!(closed_b.load(Ordering::SeqCst), 1);
+    }
+
+    /// 验证 JSON 批次快慢路径都拒绝未标记记录.
+    ///
+    /// 参数：无；断言：单条普通记录与混合批次都只接受 JSON 记录，原因计数为 format.
+    #[test]
+    fn json_batch_fast_and_slow_paths_reject_unmarked_records() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let logger = LoggerBuilder::new("json-batch")
+            .json_lines(true)
+            .add_sink(sink("ok", &writes, false, false))
+            .build()
+            .unwrap();
+
+        let mut fast = logger.batch();
+        fast.push(Record::new(Level::Info, "plain fast"));
+        assert_eq!(logger.log_batch(&mut fast), 0);
+        assert!(fast.is_empty());
+
+        let mut slow = logger.batch();
+        slow.push(Record::new(Level::Info, r#"{"n":1}"#).with_json());
+        slow.push(Record::new(Level::Info, "plain slow"));
+        assert_eq!(logger.log_batch(&mut slow), 1);
+        assert!(slow.is_empty());
+
+        assert!(logger.close(Duration::from_secs(2)));
+        let snapshot = logger.snapshot();
+        assert_eq!(snapshot.drop_reasons.format, 2, "{snapshot:?}");
+        assert_eq!(snapshot.delivered, 1, "{snapshot:?}");
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
+
+    /// 验证复用批次的 JSON 元数据在 clear/take 后归零.
+    ///
+    /// 参数：无；断言：非 JSON 记录清空后，新 JSON 批次仍能走快路径入队.
+    #[test]
+    fn reusable_batch_json_metadata_resets_after_clear_and_take() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let logger = LoggerBuilder::new("json-reuse")
+            .json_lines(true)
+            .add_sink(sink("ok", &writes, false, false))
+            .build()
+            .unwrap();
+        let mut batch = logger.batch();
+        batch.push(Record::new(Level::Info, "plain"));
+        batch.clear();
+        batch.push(Record::new(Level::Info, r#"{"n":1}"#).with_json());
+        assert_eq!(logger.log_batch(&mut batch), 1);
+        batch.push(Record::new(Level::Info, "plain again"));
+        assert_eq!(logger.log_batch(&mut batch), 0);
+        batch.clear();
+        batch.push(Record::new(Level::Info, r#"{"n":2}"#).with_json());
+        assert_eq!(logger.log_batch(&mut batch), 1);
+        assert!(logger.close(Duration::from_secs(2)));
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
     }
 
     /// 验证多 shard 预算按剩余 shard 均分.
@@ -4003,6 +5081,285 @@ beta"
         assert_accounting(&snapshot);
     }
 
+    /// 验证超过上限的 Block 等待在构建期被拒绝.
+    ///
+    /// 参数：无；断言：`Duration::MAX` 不会构造出 logger，错误是 `InvalidOverflow`.
+    #[test]
+    fn block_overflow_rejects_wait_above_limit() {
+        let error = match LoggerBuilder::new("block-too-long")
+            .queue_size(1)
+            .overflow(Overflow::Block(Duration::MAX))
+            .add_sink(SinkConfig::new(
+                "block",
+                Arc::new(BlockingSink {
+                    entered: Arc::new(AtomicUsize::new(0)),
+                    release: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
+                }),
+            ))
+            .build()
+        {
+            Ok(_) => panic!("oversized block wait must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, BuildError::InvalidOverflow(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    /// 验证饱和队列下允许的最长阻塞预算不 panic.
+    ///
+    /// 参数：无；断言：生产者在预算释放后正常入队，无 panic/预算泄漏.
+    #[test]
+    fn block_overflow_max_allowed_wait_does_not_panic_when_queue_is_saturated() {
+        let entered = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let logger = LoggerBuilder::new("block-max")
+            .queue_size(1)
+            .overflow(Overflow::Block(MAX_BLOCK_WAIT))
+            .add_sink(SinkConfig::new(
+                "block",
+                Arc::new(BlockingSink {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                }),
+            ))
+            .build()
+            .unwrap();
+        assert!(logger.log(Level::Info, "first"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while entered.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "writer never entered the blocking sink"
+            );
+            thread::yield_now();
+        }
+        // 队列预算被 writer 在途记录占满；允许的最长等待必须进入有界轮询而不是无界阻塞.
+        // 释放 sink 后生产者应成功入队.
+        let producer_logger = logger.clone();
+        let producer = thread::spawn(move || producer_logger.log(Level::Info, "after release"));
+        {
+            let (lock, condvar) = &*release;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+        let accepted = producer
+            .join()
+            .expect("max block wait producer must not panic");
+        assert!(accepted, "producer should enqueue after budget is released");
+        assert!(logger.close(Duration::from_secs(2)));
+        let snapshot = logger.snapshot();
+        assert_eq!(snapshot.drop_reasons.overload, 0, "{snapshot:?}");
+        assert_eq!(snapshot.queued_records, 0, "{snapshot:?}");
+        assert_accounting(&snapshot);
+    }
+
+    /// 验证 Block 等待在关停开始时立即放弃.
+    ///
+    /// 参数：无；断言：生产者在前一次记录仍被 sink 阻塞时等待预算，close 开始后 2 秒内返回
+    /// false，且丢弃原因记为 shutdown 而不是 overload.
+    #[test]
+    fn block_overflow_aborts_wait_when_close_starts() {
+        let entered = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let logger = LoggerBuilder::new("block-close")
+            .queue_size(1)
+            .overflow(Overflow::Block(MAX_BLOCK_WAIT))
+            .add_sink(SinkConfig::new(
+                "block",
+                Arc::new(BlockingSink {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                }),
+            ))
+            .build()
+            .unwrap();
+        assert!(logger.log(Level::Info, "first"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while entered.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "writer never entered the blocking sink"
+            );
+            thread::yield_now();
+        }
+
+        let started = Instant::now();
+        let producer_logger = logger.clone();
+        let producer = thread::spawn(move || {
+            let accepted = producer_logger.log(Level::Info, "blocked");
+            (accepted, started.elapsed())
+        });
+        // 让生产者先进入预算等待，再由另一个线程发起 close.
+        thread::sleep(Duration::from_millis(20));
+        let close_logger = logger.clone();
+        let closer = thread::spawn(move || close_logger.close(Duration::from_secs(3)));
+        thread::sleep(Duration::from_millis(100));
+
+        let (accepted, elapsed) = producer.join().expect("producer must not panic");
+        assert!(!accepted, "record accepted after shutdown began");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "producer waited {elapsed:?} despite close"
+        );
+
+        // 放行 writer，让 close 完成收尾.
+        {
+            let (lock, condvar) = &*release;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+        let closed = closer.join().expect("closer must not panic");
+        assert!(closed, "close should succeed after writer is released");
+        let snapshot = logger.snapshot();
+        assert_eq!(snapshot.drop_reasons.shutdown, 1, "{snapshot:?}");
+        assert_eq!(snapshot.drop_reasons.overload, 0, "{snapshot:?}");
+        assert_accounting(&snapshot);
+    }
+
+    /// 验证 fork 清理覆盖当前 sink 表和待关闭 sink 表.
+    ///
+    /// 参数：无；断言：两张表中的 sink 都收到一次 `discard_after_fork`.
+    #[test]
+    fn discard_after_fork_covers_current_and_pending_sinks() {
+        let current = Arc::new(AtomicUsize::new(0));
+        let pending = Arc::new(AtomicUsize::new(0));
+        let logger = LoggerBuilder::new("fork-discard")
+            .queue_size(4)
+            .add_sink(SinkConfig::new(
+                "current",
+                Arc::new(DiscardTrackSink {
+                    discards: Arc::clone(&current),
+                }),
+            ))
+            .build()
+            .unwrap();
+        logger.shared().queue_pending_close(SinkConfig::new(
+            "pending",
+            Arc::new(DiscardTrackSink {
+                discards: Arc::clone(&pending),
+            }),
+        ));
+
+        logger.discard_after_fork();
+
+        assert_eq!(current.load(Ordering::SeqCst), 1);
+        assert_eq!(pending.load(Ordering::SeqCst), 1);
+    }
+
+    /// 验证任意 writer 线程都不能进入另一个 logger 的 Block 等待.
+    ///
+    /// 参数：无；断言：A 的 writer 内调用 B.log 立即返回 false，计入 B 的 reentrant，
+    /// 且 B 的 overload 保持 0.
+    #[test]
+    fn writer_thread_cannot_block_on_another_logger() {
+        let entered_b = Arc::new(AtomicUsize::new(0));
+        let release_b = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let b = LoggerBuilder::new("cross-b")
+            .queue_size(1)
+            .overflow(Overflow::Block(MAX_BLOCK_WAIT))
+            .add_sink(SinkConfig::new(
+                "block",
+                Arc::new(BlockingSink {
+                    entered: Arc::clone(&entered_b),
+                    release: Arc::clone(&release_b),
+                }),
+            ))
+            .build()
+            .unwrap();
+        // 占满 B 的预算：writer 取走记录后阻塞在 sink 内，预算仍未归还.
+        assert!(b.log(Level::Info, "seed"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while entered_b.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "B writer never entered the blocking sink"
+            );
+            thread::yield_now();
+        }
+
+        let observed = Arc::new(Mutex::new(None));
+        let b_for_callback = b.clone();
+        let observed_for_callback = Arc::clone(&observed);
+        let a = LoggerBuilder::new("cross-a")
+            .queue_size(4)
+            .add_sink(SinkConfig::new(
+                "callback",
+                Arc::new(CallbackSink {
+                    callback: Box::new(move || {
+                        let started = Instant::now();
+                        let accepted = b_for_callback.log(Level::Info, "from a writer");
+                        let elapsed = started.elapsed();
+                        *observed_for_callback
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some((accepted, elapsed));
+                    }),
+                }),
+            ))
+            .build()
+            .unwrap();
+        assert!(a.log(Level::Info, "trigger callback"));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            if let Some(result) = *observed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            {
+                break result;
+            }
+            assert!(Instant::now() < deadline, "writer callback never ran");
+            thread::yield_now();
+        };
+        let (accepted, elapsed) = result;
+        assert!(!accepted, "writer thread must not block on another logger");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "cross-logger call waited {elapsed:?}"
+        );
+        let b_snapshot = b.snapshot();
+        assert_eq!(b_snapshot.drop_reasons.reentrant, 1, "{b_snapshot:?}");
+        assert_eq!(b_snapshot.drop_reasons.overload, 0, "{b_snapshot:?}");
+
+        {
+            let (lock, condvar) = &*release_b;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+        assert!(b.close(Duration::from_secs(3)));
+        assert!(a.close(Duration::from_secs(3)));
+    }
+
+    /// 验证入队预算租约在 Drop 时归还、defuse 后不重复归还.
+    ///
+    /// 参数：无；断言：reserve 后预算计入快照；租约 drop 后归还；defuse 后 Drop 不再归还.
+    #[test]
+    fn queue_lease_returns_reserved_budget_on_drop() {
+        let logger = LoggerBuilder::new("lease")
+            .queue_size(8)
+            .add_sink(sink("lease", &Arc::new(AtomicUsize::new(0)), false, false))
+            .build()
+            .unwrap();
+        let shared = logger.shared();
+        assert!(shared.reserve_records(3, 128));
+        assert_eq!(logger.snapshot().queued_records, 3);
+        {
+            let lease = QueueLease::new(shared, 3, 128);
+            drop(lease);
+        }
+        assert_eq!(logger.snapshot().queued_records, 0);
+        assert!(shared.reserve_records(2, 64));
+        {
+            let mut lease = QueueLease::new(shared, 2, 64);
+            lease.defuse();
+        }
+        assert_eq!(logger.snapshot().queued_records, 2);
+        shared.release_records(2, 64);
+        assert_eq!(logger.snapshot().queued_records, 0);
+    }
+
     /// 验证 `try_log_many` 在 Block 配置下也不会阻塞；参数无.
     #[test]
     fn try_log_many_does_not_block_when_queue_full() {
@@ -4074,5 +5431,295 @@ beta"
         logger.shared().active_producers.sub();
         assert!(logger.close(Duration::from_secs(2)));
         assert!(logger.is_closed());
+    }
+}
+
+#[cfg(test)]
+mod stress_tests {
+    //! 数据接口压测.
+    //!
+    //! 这些测试默认 `#[ignore]`：单条 100M 用例在设计上要跑数十秒，只在发布前用 release 模式
+    //! 手动执行：
+    //! `cargo test --release --features all-io --lib stress_ -- --ignored --nocapture`.
+    //!
+    //! 设计原因：
+    //! - 使用计数 sink 而不是文件 sink，把压测从磁盘带宽中解耦，专门验证入队/预算/channel 路径；
+    //! - 使用 `Overflow::Block` 且队列足够大，任何丢弃都会让 `dropped` 断言失败，避免“压测通过但
+    //!   实际是丢数据”；
+    //! - 吞吐与耗时只在 `--nocapture` 下打印，供人工对比不同机器/优化版本，不作为 CI 硬门禁.
+
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    /// 只计数、不分配的 sink.
+    ///
+    /// 字段：`records` 是成功交给 sink 的记录（预格式化块按行）总数.
+    struct CountingSink {
+        records: Arc<AtomicUsize>,
+    }
+
+    impl Sink for CountingSink {
+        /// 写单条记录；参数 `_record`，返回成功.
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            self.records.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        /// 批量写；参数 `records`，按条累加.
+        fn write_batch_all(&self, records: &[Record]) -> Result<(), SinkError> {
+            self.records.fetch_add(records.len(), Ordering::Relaxed);
+            Ok(())
+        }
+
+        /// 预格式化块写；参数 `_level`/`block`，按行累加.
+        fn write_preformatted_block(&self, _level: Level, block: &str) -> Result<(), SinkError> {
+            self.records
+                .fetch_add(block.lines().count(), Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// 构建压测 logger.
+    ///
+    /// 参数：`name` 名字；`records` 计数 sink 的目标.
+    /// 返回值：队列 65,536、`Block` 溢出策略的 logger.
+    /// 队列足够吸收 producer/writer 的短期抖动，且任何真实丢弃都会体现为计数不符.
+    fn stress_logger(name: &str, records: &Arc<AtomicUsize>) -> Logger {
+        LoggerBuilder::new(name)
+            .queue_size(65_536)
+            .overflow(Overflow::Block(MAX_BLOCK_WAIT))
+            .add_sink(SinkConfig::new(
+                "counting",
+                Arc::new(CountingSink {
+                    records: Arc::clone(records),
+                }),
+            ))
+            .build()
+            .unwrap()
+    }
+
+    /// 校验全部记录送达、无丢弃并打印吞吐.
+    ///
+    /// 参数：`logger` 压测 logger；`records` sink 侧计数；`expected` 期望条数；
+    /// `label` 用例名；`elapsed` 生产阶段耗时.
+    /// 失败信息会带上完整丢弃原因，便于区分过载/关停/写错误.
+    fn assert_all_delivered(
+        logger: &Logger,
+        records: &AtomicUsize,
+        expected: usize,
+        label: &str,
+        elapsed: Duration,
+    ) {
+        assert!(
+            logger.flush(Duration::from_secs(120)),
+            "{label}: flush failed"
+        );
+        let snapshot = logger.snapshot();
+        assert_eq!(
+            snapshot.delivered, expected as u64,
+            "{label}: dropped={:?}",
+            snapshot.drop_reasons
+        );
+        assert_eq!(snapshot.dropped, 0, "{label}: {:?}", snapshot.drop_reasons);
+        assert_eq!(
+            records.load(Ordering::Relaxed),
+            expected,
+            "{label}: sink saw a different record count"
+        );
+        let per_second = expected as f64 / elapsed.as_secs_f64();
+        println!("{label}: {expected} records in {elapsed:?} ({per_second:.0}/s)");
+        assert!(
+            logger.close(Duration::from_secs(30)),
+            "{label}: close failed"
+        );
+    }
+
+    /// 压测单条文本入口 `Logger::log`：100M 条.
+    ///
+    /// 参数：无；断言：100M 条全部送达、无丢弃.
+    #[test]
+    #[ignore = "100M records; run in release mode with --ignored --nocapture"]
+    fn stress_log_100m() {
+        const RECORDS: usize = 100_000_000;
+        let records = Arc::new(AtomicUsize::new(0));
+        let logger = stress_logger("stress-log", &records);
+        let started = Instant::now();
+        let mut rejected = 0usize;
+        for _ in 0..RECORDS {
+            if !logger.log(Level::Info, "stress") {
+                rejected += 1;
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(rejected, 0, "log rejected {rejected} records");
+        assert_all_delivered(&logger, &records, RECORDS, "log", elapsed);
+    }
+
+    /// 压测批量迭代器入口 `Logger::log_many`：100M 条.
+    ///
+    /// 参数：无；断言：100M 条全部送达、无丢弃.
+    #[test]
+    #[ignore = "100M records; run in release mode with --ignored --nocapture"]
+    fn stress_log_many_100m() {
+        const RECORDS: usize = 100_000_000;
+        let records = Arc::new(AtomicUsize::new(0));
+        let logger = stress_logger("stress-many", &records);
+        let started = Instant::now();
+        let queued = logger.log_many((0..RECORDS).map(|_| Record::new(Level::Info, "many")));
+        let elapsed = started.elapsed();
+        assert_eq!(queued, RECORDS, "log_many enqueued {queued}");
+        assert_all_delivered(&logger, &records, RECORDS, "log_many", elapsed);
+    }
+
+    /// 压测可复用批次入口 `RecordBatch + Logger::log_batch`：100M 条.
+    ///
+    /// 参数：无；断言：100M 条全部送达、无丢弃.
+    #[test]
+    #[ignore = "100M records; run in release mode with --ignored --nocapture"]
+    fn stress_log_batch_100m() {
+        const RECORDS: usize = 100_000_000;
+        const CHUNK: usize = 10_000;
+        let records = Arc::new(AtomicUsize::new(0));
+        let logger = stress_logger("stress-batch", &records);
+        let mut batch = logger.batch();
+        let started = Instant::now();
+        let mut queued = 0usize;
+        for _ in 0..RECORDS / CHUNK {
+            for _ in 0..CHUNK {
+                batch.push(Record::new(Level::Info, "batch"));
+            }
+            queued += logger.log_batch(&mut batch);
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(queued, RECORDS, "log_batch enqueued {queued}");
+        assert_all_delivered(&logger, &records, RECORDS, "log_batch", elapsed);
+    }
+
+    /// 压测预格式化块入口 `Logger::log_preformatted_block`：100M 行.
+    ///
+    /// 参数：无；断言：100M 行全部送达、无丢弃.
+    #[test]
+    #[ignore = "100M lines; run in release mode with --ignored --nocapture"]
+    fn stress_log_preformatted_block_100m() {
+        const LINES: usize = 100_000_000;
+        const LINES_PER_BLOCK: usize = 10_000;
+        let records = Arc::new(AtomicUsize::new(0));
+        let logger = stress_logger("stress-block", &records);
+        let block = "x\n".repeat(LINES_PER_BLOCK - 1) + "x";
+        let blocks = LINES / LINES_PER_BLOCK;
+        let started = Instant::now();
+        let mut queued = 0usize;
+        for _ in 0..blocks {
+            queued += logger.log_preformatted_block(Level::Info, block.clone());
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(queued, LINES, "log_preformatted_block enqueued {queued}");
+        assert_all_delivered(&logger, &records, LINES, "log_preformatted_block", elapsed);
+    }
+
+    /// 压测并发生产者与 flush/reopen/snapshot 控制路径：4 线程 × 1M.
+    ///
+    /// 参数：无；断言：4M 条全部送达、无丢弃，flush/reopen/set_level 与写入并发完成后
+    /// close 成功.
+    /// `flush` 会向同一 writer 队列发送屏障并等待 ack；该用例验证屏障不会丢记录、不会死锁.
+    #[test]
+    #[ignore = "4M records + concurrent control calls; release mode"]
+    fn stress_concurrent_producers_and_control_4m() {
+        const PER_THREAD: usize = 1_000_000;
+        const THREADS: usize = 4;
+        let records = Arc::new(AtomicUsize::new(0));
+        let logger = Arc::new(stress_logger("stress-concurrent", &records));
+        let started = Instant::now();
+        thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let logger = Arc::clone(&logger);
+                scope.spawn(move || {
+                    for _ in 0..PER_THREAD {
+                        assert!(logger.log(Level::Info, "parallel"));
+                    }
+                });
+            }
+            for _ in 0..100 {
+                assert!(logger.flush(Duration::from_secs(10)), "flush failed");
+                let _ = logger.snapshot();
+                logger.set_level(Level::Info);
+                assert!(logger.reopen(Duration::from_secs(10)), "reopen failed");
+            }
+        });
+        let elapsed = started.elapsed();
+        assert_all_delivered(
+            &logger,
+            &records,
+            PER_THREAD * THREADS,
+            "concurrent",
+            elapsed,
+        );
+    }
+
+    /// 压测非阻塞与预处理接口：每条路径 1M 条.
+    ///
+    /// 参数：无；断言：成功入队数 + 过载丢弃数 = 5M，且 sink 看到的条数等于成功入队数.
+    /// 覆盖 `log_record`/`try_log_record`/`try_log_many`/`try_log_batch`/`batch` 池复用.
+    /// `try_*` 的契约是“永不阻塞”，队列满时按过载丢弃是允许结果，因此这里不做零丢弃断言，
+    /// 而是校验会计守恒：每个未被接受的记录都必须出现在 `overload` 计数里.
+    #[test]
+    #[ignore = "5M records across non-blocking interfaces"]
+    fn stress_nonblocking_interfaces_5m() {
+        const PER_PATH: usize = 1_000_000;
+        const TOTAL: usize = PER_PATH * 5;
+        let records = Arc::new(AtomicUsize::new(0));
+        let logger = stress_logger("stress-try", &records);
+        let started = Instant::now();
+        let mut queued = 0usize;
+        for _ in 0..PER_PATH {
+            if logger.log_record(Record::new(Level::Info, "record")) {
+                queued += 1;
+            }
+        }
+        for _ in 0..PER_PATH {
+            if logger.try_log_record(Record::new(Level::Info, "try-record")) {
+                queued += 1;
+            }
+        }
+        queued += logger.try_log_many((0..PER_PATH).map(|_| Record::new(Level::Info, "try-many")));
+        let mut batch = logger.batch();
+        for _ in 0..PER_PATH / 10_000 {
+            for _ in 0..10_000 {
+                batch.push(Record::new(Level::Info, "try-batch"));
+            }
+            queued += logger.try_log_batch(&mut batch);
+        }
+        for _ in 0..PER_PATH {
+            if logger.try_log_record(Record::new(Level::Info, "try-record-2")) {
+                queued += 1;
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(logger.flush(Duration::from_secs(120)), "flush failed");
+        let snapshot = logger.snapshot();
+        assert_eq!(
+            snapshot.delivered, queued as u64,
+            "delivered/sink accounting mismatch: {:?}",
+            snapshot.drop_reasons
+        );
+        assert_eq!(records.load(Ordering::Relaxed), queued);
+        assert_eq!(
+            snapshot.dropped,
+            (TOTAL - queued) as u64,
+            "{:?}",
+            snapshot.drop_reasons
+        );
+        assert_eq!(
+            snapshot.drop_reasons.overload,
+            (TOTAL - queued) as u64,
+            "try_* 的拒绝必须只来自过载: {:?}",
+            snapshot.drop_reasons
+        );
+        let per_second = TOTAL as f64 / elapsed.as_secs_f64();
+        println!(
+            "nonblocking: {TOTAL} attempts in {elapsed:?} ({per_second:.0}/s), queued={queued}"
+        );
+        assert!(logger.close(Duration::from_secs(30)), "close failed");
     }
 }

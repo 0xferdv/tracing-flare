@@ -36,7 +36,8 @@ pub struct FlareHandle {
 
 /// 所有 service 与 layer 的聚合健康.
 ///
-/// 字段：`services` 是每个 service 的快照；`layer` 是路由/过滤/转发计数.
+/// 字段：`services` 是每个 service 的快照；`layer` 是路由/过滤/转发计数；
+/// `resources` 是进程级 writer/fd 预算占用.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[non_exhaustive]
@@ -45,6 +46,8 @@ pub struct FlareHealth {
     pub services: Vec<ServiceHealth>,
     /// layer 级计数.
     pub layer: FlareStatsSnapshot,
+    /// 进程级资源预算占用.
+    pub resources: crate::resource::ProcessResources,
 }
 
 /// 单个 service 的健康.
@@ -166,14 +169,17 @@ impl FlareGuard {
     /// 返回值：`FlareShutdownReport`.
     /// 与 `shutdown` 的区别是能区分超时与 flush/close 失败，并给出最终计数.
     pub fn shutdown_report(&self, timeout: Option<Duration>) -> FlareShutdownReport {
-        self.router.mark_closed();
         let deadline = deadline(timeout.unwrap_or(self.default_timeout));
+        let closing_timed_out = !self
+            .router
+            .mark_closed(deadline.saturating_duration_since(Instant::now()));
         let mut services = Vec::new();
         for entry in self.router.all_entries() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let report = entry.logger.close_with_report(remaining);
             if !report.timed_out {
                 // 超时关停可能仍有 writer 在写；保留实例锁，防止另一个进程并发写同一文件.
+                // 文件描述符预算挂在 runtime 上，随最后一个 writer/句柄释放，不能在此提前归还.
                 entry.release_lock();
             }
             services.push(ServiceShutdownReport {
@@ -184,8 +190,8 @@ impl FlareGuard {
             });
         }
         FlareShutdownReport {
-            ok: services.iter().all(|service| service.report.ok),
-            timed_out: services.iter().any(|service| service.report.timed_out),
+            ok: !closing_timed_out && services.iter().all(|service| service.report.ok),
+            timed_out: closing_timed_out || services.iter().any(|service| service.report.timed_out),
             services,
         }
     }
@@ -197,6 +203,21 @@ impl FlareGuard {
     pub fn after_fork_child(&self) {
         crate::logger::after_fork_child();
         self.router.discard_after_fork();
+    }
+
+    /// 移除一个动态 service，释放其路由、锁、文件和线程预算.
+    ///
+    /// 参数：`name` 是动态 service 名；`timeout` 是关闭 writer 的预算.
+    /// 返回值：writer 已关闭且路由已移除为 true；名称不存在或关闭超时为 false；静态 service 或
+    /// fork 子进程返回错误.
+    /// 超时仍未关闭时 service 保持 `Closing`，路由与实例锁暂不释放，可再次调用本方法重试.
+    pub fn remove_service(
+        &self,
+        name: &str,
+        timeout: Option<Duration>,
+    ) -> Result<bool, crate::FlareError> {
+        let timeout = timeout.unwrap_or(self.default_timeout);
+        self.router.remove_dynamic(name, timeout)
     }
 
     /// 按 service 名或 target 取句柄.
@@ -270,6 +291,7 @@ impl FlareGuard {
                 })
                 .collect(),
             layer: self.router.stats().snapshot(),
+            resources: crate::resource::snapshot(),
         }
     }
 

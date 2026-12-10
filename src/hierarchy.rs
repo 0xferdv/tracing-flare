@@ -26,7 +26,7 @@ use crate::engine::record::Record;
 use crate::engine::runtime::BATCH_MAX;
 use crate::error::FlareError;
 use crate::level::FlareLevel;
-use crate::logger::Logger;
+use crate::logger::{resolve_service_with_binding, Logger, ServiceBinding};
 use crate::router::ServiceEntry;
 
 /// 表示 logger/handler 级别未设置（Python 的 NOTSET）.
@@ -39,6 +39,11 @@ pub(crate) const MAX_HANDLERS_PER_LOGGER: usize = 16;
 ///
 /// 父链长度由名字中的点决定，但不能让异常长名字放大单条日志的 cost；达到上限后停止收集.
 pub(crate) const MAX_PLAN_HANDLERS: usize = 64;
+/// 父链/传播计划的最大上溯深度.
+///
+/// 与注册表允许缓存的最大段数一致：段数更多的名字不进入缓存，也不应让单条日志执行 O(n) 次
+/// 父 facade 创建与字符串切分；达到上限后停止上溯，已收集的级别/handler 仍然生效.
+pub(crate) const MAX_PLAN_DEPTH: usize = crate::logger::MAX_LOGGER_NAME_SEGMENTS;
 
 /// 层级配置 generation.
 ///
@@ -92,7 +97,7 @@ pub(crate) fn root_logger() -> Logger {
 
 /// 一个 handler 的共享状态.
 ///
-/// `service` 是弱引用，避免 handler 让已关停的 service/writer 无法释放；router 替换后
+/// `service` 是带 Router 身份的弱引用，避免 handler 让已关停的 service/writer 无法释放；router 替换后
 /// 首次使用会按 `lookup_name` 重新绑定.
 struct HandlerInner {
     /// 进程内唯一身份，用于同一 logger 去重.
@@ -101,8 +106,8 @@ struct HandlerInner {
     name: Arc<str>,
     /// service 精确名，用于 router 替换后的重绑定.
     lookup_name: Arc<str>,
-    /// 目标 service 弱引用.
-    service: ArcSwap<Option<Weak<ServiceEntry>>>,
+    /// 带快照身份的目标 service 弱引用.
+    service: ArcSwap<Option<ServiceBinding>>,
     /// handler 自身的最低级别；NOTSET 表示不额外过滤.
     level: AtomicI32,
 }
@@ -161,7 +166,7 @@ impl Handler {
                 id: NEXT_HANDLER_ID.fetch_add(1, Ordering::Relaxed),
                 name: Arc::from(logger.name()),
                 lookup_name: Arc::from(service.name.as_str()),
-                service: ArcSwap::from_pointee(Some(Arc::downgrade(&service))),
+                service: ArcSwap::from_pointee(None),
                 level: AtomicI32::new(NOTSET),
             }),
         })
@@ -200,16 +205,7 @@ impl Handler {
     /// 参数：无.
     /// 返回值：仍存活的 service；router 已销毁或 service 不存在时为 `None`.
     pub(crate) fn service(&self) -> Option<Arc<ServiceEntry>> {
-        if let Some(weak) = self.inner.service.load().as_ref().as_ref() {
-            if let Some(service) = weak.upgrade() {
-                return Some(service);
-            }
-        }
-        let service = crate::logger::resolve_service(&self.inner.lookup_name)?;
-        self.inner
-            .service
-            .store(Arc::new(Some(Arc::downgrade(&service))));
-        Some(service)
+        resolve_service_with_binding(&self.inner.lookup_name, &self.inner.service)
     }
 
     /// 是否仍能解析到 service；参数无.
@@ -397,7 +393,13 @@ impl HierarchyState {
         let mut seen: SmallVec<[u64; 8]> = SmallVec::new();
         let mut current = Some(logger.clone());
         let mut collecting_handlers = true;
+        let mut depth = 0usize;
         while let Some(node) = current {
+            // 名字段数无界时父链也会无界；限制上溯深度，保证单条日志的计划构建成本有上限.
+            if depth == MAX_PLAN_DEPTH {
+                break;
+            }
+            depth += 1;
             let state = node.hierarchy_state();
             if effective_level.is_none() {
                 effective_level = state.level();
@@ -423,6 +425,14 @@ impl HierarchyState {
         }
         let plan = Arc::new(RoutePlan {
             effective_level,
+            resolved: handlers
+                .iter()
+                .map(|handler| ResolvedHandler {
+                    service: handler
+                        .service()
+                        .map_or_else(Weak::new, |service| Arc::downgrade(&service)),
+                })
+                .collect(),
             handlers: Arc::from(handlers),
         });
         self.plan.store(Arc::new(Some(PlanCache {
@@ -441,6 +451,33 @@ struct PlanCache {
     plan: Arc<RoutePlan>,
 }
 
+/// 计划内 handler 的目标 service 解析缓存.
+///
+/// 字段：`service` 是弱引用，不延长 service 生命周期.
+/// 计划本身按全局 generation 校验；service 在计划有效期内被移除时弱引用失效，
+/// 调用方回退到 `Handler::service()` 重新解析，而不是使用过期目标.
+struct ResolvedHandler {
+    service: Weak<ServiceEntry>,
+}
+
+impl ResolvedHandler {
+    /// 尝试取得仍然活跃的 service；参数无.
+    #[inline]
+    fn upgrade(&self) -> Option<Arc<ServiceEntry>> {
+        self.service.upgrade().filter(|service| service.is_active())
+    }
+}
+
+impl std::fmt::Debug for ResolvedHandler {
+    /// 只输出弱引用存活状态；service 本身不要求 `Debug`.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResolvedHandler")
+            .field("strong_count", &self.service.strong_count())
+            .finish()
+    }
+}
+
 /// 一次日志事件的投递计划.
 #[derive(Debug)]
 pub(crate) struct RoutePlan {
@@ -448,6 +485,10 @@ pub(crate) struct RoutePlan {
     pub(crate) effective_level: Option<FlareLevel>,
     /// 去重后的 handler 列表.
     pub(crate) handlers: Arc<[Handler]>,
+    /// 与 `handlers` 一一对应的 service 弱引用.
+    ///
+    /// 计划构建时解析一次，事件路径不再逐 handler 读取默认 Router/路由快照.
+    resolved: Arc<[ResolvedHandler]>,
 }
 
 impl RoutePlan {
@@ -463,11 +504,11 @@ impl RoutePlan {
     /// 返回值：去重后的 service 列表；同一 service 被多个 handler 引用只保留一次.
     pub(crate) fn services_for(&self, level: FlareLevel) -> SmallVec<[Arc<ServiceEntry>; 4]> {
         let mut services: SmallVec<[Arc<ServiceEntry>; 4]> = SmallVec::new();
-        for handler in self.handlers.iter() {
+        for (handler, resolved) in self.handlers.iter().zip(self.resolved.iter()) {
             if !handler.accepts(level) {
                 continue;
             }
-            let Some(service) = handler.service() else {
+            let Some(service) = resolved.upgrade().or_else(|| handler.service()) else {
                 continue;
             };
             if services
@@ -496,8 +537,8 @@ impl RoutePlan {
         blocking: bool,
     ) -> usize {
         let mut targets: SmallVec<[(Arc<ServiceEntry>, Option<FlareLevel>); 4]> = SmallVec::new();
-        for handler in self.handlers.iter() {
-            let Some(service) = handler.service() else {
+        for (handler, resolved) in self.handlers.iter().zip(self.resolved.iter()) {
+            let Some(service) = resolved.upgrade().or_else(|| handler.service()) else {
                 continue;
             };
             let handler_level = handler.level();

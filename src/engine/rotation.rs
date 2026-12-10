@@ -63,16 +63,19 @@ impl TimeVariant {
 
     /// 返回粒度对应的秒步长.
     ///
-    /// 参数：`interval` 是间隔倍数；返回值：秒数.
+    /// 参数：`interval` 是间隔倍数（调用方保证 >0）；返回值：秒数或 None（乘过 `i64`）.
     /// 周固定 7 天，午夜按 1 天.
-    fn step_seconds(self, interval: i64) -> i64 {
-        match self {
-            Self::Second => interval,
-            Self::Minute => 60 * interval,
-            Self::Hour => 3_600 * interval,
-            Self::Day | Self::Midnight => DAY_SECONDS * interval,
-            Self::Week => DAY_SECONDS * 7 * interval,
-        }
+    /// 用 `checked_mul` 而不是乘号：`interval` 来自用户配置，`i64::MAX` 级别的值在
+    /// debug 构建会触发溢出 panic,必须在构建期转成配置错误.
+    fn step_seconds(self, interval: i64) -> Option<i64> {
+        let multiplier: i64 = match self {
+            Self::Second => 1,
+            Self::Minute => 60,
+            Self::Hour => 3_600,
+            Self::Day | Self::Midnight => DAY_SECONDS,
+            Self::Week => DAY_SECONDS * 7,
+        };
+        multiplier.checked_mul(interval)
     }
 
     /// 是否为墙钟边界模式；参数无，返回 bool.
@@ -144,13 +147,18 @@ impl TimeRotation {
         if at_time.0 > 23 || at_time.1 > 59 || at_time.2 > 59 {
             return Err("at_time hour/minute/second out of range".to_string());
         }
+        let Some(step) = variant.step_seconds(interval) else {
+            return Err(format!(
+                "rotation interval {interval} overflows the seconds step of granularity {when:?}"
+            ));
+        };
         let mut rotation = Self {
             at_time,
             utc,
             keep,
             variant,
             weekday,
-            step: variant.step_seconds(interval),
+            step,
             anchored: false,
             last_now: Cell::new(0.0),
             rollover_at: 0.0,
@@ -428,10 +436,15 @@ impl TimeRotation {
             return found;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
+            // `DirEntry::file_type` 不跟随符号链接/目录联接：归档清理只处理常规文件，
+            // 否则攻击者可用一个指向任意位置的链接让轮转让 rename/删除落在目录之外.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
                 continue;
             }
+            let path = entry.path();
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -570,10 +583,12 @@ impl SizeRotation {
             if let Some(number) = self.index_of(&archive) {
                 // 目标基于原始文件名构造：`<file>.<n+1>`，不能变成 `<file>.<n>.<n+1>`；
                 // 压缩归档保留自己的后缀.
-                steps.push((
-                    archive.clone(),
-                    with_index_like(&archive, file_path, number + 1),
-                ));
+                // 极端文件名（`.18446744073709551615`）无法再顺移：跳过而不是溢出 panic，
+                // 该归档保持原位，由保留策略在下一次清理时处理.
+                let Some(next) = number.checked_add(1) else {
+                    continue;
+                };
+                steps.push((archive.clone(), with_index_like(&archive, file_path, next)));
             }
         }
         steps.push((file_path.to_path_buf(), with_index(file_path, 1)));
@@ -606,10 +621,14 @@ impl SizeRotation {
             return found;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
+            // 与时间轮转归档扫描相同：只接受目录项本身是常规文件，不跟随符号链接.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
                 continue;
             }
+            let path = entry.path();
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -956,6 +975,81 @@ mod tests {
             } => assert_eq!(time.rollover_at, planned),
             _ => unreachable!(),
         }
+    }
+
+    /// 创建旋转测试用隔离目录.
+    ///
+    /// 参数：`tag` 区分同进程内不同测试；返回值：已创建的目录.
+    /// 用 PID + 纳秒避免并行测试冲突；目录内的文件由测试自行清理.
+    fn rotation_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tracing-flare-rotation-{}-{tag}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 验证极端 interval 转成配置错误而不是溢出 panic.
+    #[test]
+    fn interval_overflow_is_rejected_as_config_error() {
+        let error = TimeRotation::new("M", i64::MAX, None, true, 7, Some(0.0))
+            .expect_err("overflowing interval must be rejected");
+        assert!(error.contains("overflows"), "{error}");
+    }
+
+    /// 验证 `.u64::MAX` 归档不会被 `+1` 溢出打断轮转.
+    #[test]
+    fn archive_steps_skip_u64_max_index_without_overflow() {
+        let dir = rotation_temp_dir("max-index");
+        let active = dir.join("app.log");
+        fs::write(&active, b"active").unwrap();
+        fs::write(dir.join("app.log.18446744073709551615"), b"old").unwrap();
+        let rotation = SizeRotation {
+            max_bytes: 1024,
+            keep: 3,
+        };
+        let steps = rotation.archive_steps(&active);
+        assert_eq!(
+            steps.len(),
+            1,
+            "overflowing archive must stay in place: {steps:?}"
+        );
+        assert_eq!(steps[0].1, dir.join("app.log.1"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 验证符号链接不会被当作可 rename/删除的归档.
+    #[test]
+    fn archive_scan_ignores_symlinked_archives() {
+        let dir = rotation_temp_dir("symlink");
+        let active = dir.join("app.log");
+        fs::write(&active, b"active").unwrap();
+        let target = dir.join("outside.log");
+        fs::write(&target, b"outside").unwrap();
+        let link = dir.join("app.log.1");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let created = false;
+        if created {
+            let rotation = SizeRotation {
+                max_bytes: 1024,
+                keep: 3,
+            };
+            assert!(
+                rotation.archives(&active).is_empty(),
+                "symlinked archive must not be treated as a regular archive"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

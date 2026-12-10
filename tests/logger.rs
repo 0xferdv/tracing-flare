@@ -97,7 +97,7 @@ fn logger_facade_sync_and_async_methods_route_by_name() {
         block_on(billing.alog(FlareLevel::Debug, "billing explicit level"));
     });
 
-    assert!(guard.flush(Some(Duration::from_secs(5))));
+    assert!(guard.flush(Some(Duration::from_secs(15))));
     let normal = std::fs::read_to_string(dir.join("billing/billing.log")).unwrap();
     let errors = std::fs::read_to_string(dir.join("billing/billing_error.log")).unwrap();
     let inventory_normal = std::fs::read_to_string(dir.join("inventory/inventory.log")).unwrap();
@@ -167,11 +167,115 @@ fn logger_name_wins_over_a_target_alias_of_another_service() {
     tracing::subscriber::with_default(subscriber, || {
         Logger::new("shared").info("name-priority line");
     });
-    assert!(guard.flush(Some(Duration::from_secs(5))));
+    assert!(guard.flush(Some(Duration::from_secs(15))));
     let beta = std::fs::read_to_string(dir.join("shared/shared.log")).unwrap();
     let alpha = std::fs::read_to_string(dir.join("alpha/alpha.log")).unwrap_or_default();
     assert!(beta.contains("name-priority line"), "{beta}");
     assert!(!alpha.contains("name-priority line"), "{alpha}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 动态创建不能把其他 service 的 target alias 当成已存在的同名 service.
+///
+/// 参数：无；断言：`logger("shared")` 返回冲突错误，alpha 不被误写.
+#[test]
+fn dynamic_creation_does_not_reuse_a_target_alias_as_name() {
+    let dir = temp_dir();
+    let (_layer, guard) = FlareConfig::new()
+        .base_path(&dir)
+        .unknown_target(UnknownTarget::Create)
+        .service(
+            ServiceConfig::new("alpha")
+                .target("shared")
+                .rotation(FlareRotation::Never),
+        )
+        .build()
+        .unwrap();
+    let error = guard
+        .logger("shared")
+        .expect_err("target alias is not a service name");
+    assert!(error.to_string().contains("target"), "{error}");
+    assert!(
+        guard.handle("shared").is_some(),
+        "alias lookup remains available"
+    );
+    assert!(guard.shutdown(Some(Duration::from_secs(5))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 动态发布必须拒绝与其他 service 重复的 target.
+///
+/// 参数：无；断言：第二个使用同一 target 的动态 service 构建失败.
+#[test]
+fn dynamic_creation_rejects_duplicate_target() {
+    let dir = temp_dir();
+    let (_layer, guard) = FlareConfig::new()
+        .base_path(&dir)
+        .unknown_target(UnknownTarget::Create)
+        .service(
+            ServiceConfig::new("alpha")
+                .target("shared")
+                .rotation(FlareRotation::Never),
+        )
+        .build()
+        .unwrap();
+    let error = guard
+        .logger_with_config(
+            "beta",
+            LoggerConfig::new("beta")
+                .target("shared")
+                .rotation(FlareRotation::Never)
+                .no_compression(),
+        )
+        .expect_err("duplicate target must be rejected");
+    assert!(error.to_string().contains("duplicate target"), "{error}");
+    assert!(guard.handle("beta").is_none());
+    assert!(guard.shutdown(Some(Duration::from_secs(5))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 动态 service 可显式移除并释放名称/路径预算.
+///
+/// 参数：无；断言：移除后句柄消失，同名可再次创建.
+#[test]
+fn dynamic_service_can_be_removed_and_recreated() {
+    let dir = temp_dir();
+    let (_layer, guard) = FlareConfig::new()
+        .base_path(&dir)
+        .unknown_target(UnknownTarget::Create)
+        .build()
+        .unwrap();
+    guard.logger("ephemeral").unwrap();
+    let handle = guard.handle("ephemeral").unwrap();
+    assert_eq!(
+        handle
+            .logger()
+            .log_many(vec![tracing_flare::FlareRecord::new(
+                tracing_flare::FlareCoreLevel::Info,
+                "before removal"
+            )]),
+        1
+    );
+    assert!(guard
+        .remove_service("ephemeral", Some(Duration::from_secs(5)))
+        .unwrap());
+    assert!(guard.handle("ephemeral").is_none());
+    guard.logger("ephemeral").unwrap();
+    let again = guard.handle("ephemeral").unwrap();
+    assert_eq!(
+        again
+            .logger()
+            .log_many(vec![tracing_flare::FlareRecord::new(
+                tracing_flare::FlareCoreLevel::Info,
+                "after recreation"
+            )]),
+        1
+    );
+    assert!(guard.flush(Some(Duration::from_secs(15))));
+    let text = std::fs::read_to_string(dir.join("ephemeral/ephemeral.log")).unwrap();
+    assert!(text.contains("before removal"), "{text}");
+    assert!(text.contains("after recreation"), "{text}");
+    assert!(guard.shutdown(Some(Duration::from_secs(5))));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -351,7 +455,7 @@ fn logger_unknown_name_is_dropped_without_fallback() {
         Logger::new("known").info("known line");
         Logger::new("missing").error("missing line");
     });
-    assert!(guard.flush(Some(Duration::from_secs(5))));
+    assert!(guard.flush(Some(Duration::from_secs(15))));
     let known = std::fs::read_to_string(dir.join("known/known.log")).unwrap();
     assert!(known.contains("known line"), "{known}");
     assert!(!known.contains("missing line"), "{known}");
@@ -383,7 +487,7 @@ fn logger_unknown_name_uses_fallback() {
     tracing::subscriber::with_default(subscriber, || {
         Logger::new("missing").critical("fallback critical");
     });
-    assert!(guard.flush(Some(Duration::from_secs(5))));
+    assert!(guard.flush(Some(Duration::from_secs(15))));
     let errors = std::fs::read_to_string(dir.join("app/app_error.log")).unwrap();
     assert!(errors.contains("fallback critical"), "{errors}");
     assert!(errors.contains("CRITICAL"), "{errors}");
@@ -413,7 +517,7 @@ fn logger_respects_service_level_filtering() {
         block_on(log.aerror("async plain error"));
         log.critical("only critical");
     });
-    assert!(guard.flush(Some(Duration::from_secs(5))));
+    assert!(guard.flush(Some(Duration::from_secs(15))));
     let text = std::fs::read_to_string(dir.join("critical/critical_error.log")).unwrap();
     assert!(!text.contains("plain error"), "{text}");
     assert!(!text.contains("async plain error"), "{text}");

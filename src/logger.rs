@@ -9,7 +9,7 @@
 //! - `Logger::new` 创建不缓存的 facade；`get_logger/get_handler` 走进程级注册表，同名返回同一对象；
 //! - 同步方法立即 emit；异步方法在首次 poll 时 emit，不阻塞 executor；
 //! - 热路径通过 TLS 携带调用点与 logger 名，避免把内部字段复制进每条记录；
-//! - 注册表有 65,536 上限，超出后退化为未缓存 facade，防止用户输入生成无限名字.
+//! - 注册表有 65,536 条与名字长度/段数上限，超出后退化为未缓存 facade，防止用户输入生成无限名字.
 //!
 //! ```no_run
 //! use tracing_flare::Logger;
@@ -26,15 +26,15 @@ use std::fmt;
 use std::fmt::Display;
 use std::panic::Location;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use arc_swap::ArcSwap;
 
 use crate::config::{FlareConfig, LoggerConfig};
 use crate::error::FlareError;
 use crate::level::FlareLevel;
-use crate::router::{Router, ServiceEntry};
+use crate::router::{RouteTable, Router, ServiceEntry};
 
 /// `Logger` 事件使用的保留 tracing target.
 ///
@@ -52,11 +52,10 @@ pub(crate) const CRITICAL_FIELD: &str = "flare_level";
 ///
 /// 字段：
 /// - `name`：共享的 service/logger 名；
-/// - `service`：最近一次解析到的 service 弱引用；命中时跳过 Router 查找.
-///   router 替换、shutdown 或 fork 子进程会清空该绑定，避免使用旧 service.
+/// - `service`：带 RouterId/epoch 的弱绑定；使用时必须与当前默认 Router 快照一致，旧 Router 的迟到写入不会生效.
 struct LoggerInner {
     name: Arc<str>,
-    service: ArcSwap<Option<Weak<ServiceEntry>>>,
+    service: ArcSwap<Option<ServiceBinding>>,
     /// 可选 Python 风格父子/handler 状态；feature 关闭时不存在，不增加对象大小.
     #[cfg(feature = "python-hierarchy")]
     hierarchy: crate::hierarchy::HierarchyState,
@@ -69,6 +68,96 @@ impl fmt::Debug for LoggerInner {
             .field("name", &self.name)
             .finish()
     }
+}
+
+/// 带路由快照身份的 service 弱绑定.
+///
+/// 字段：`router_id/generation` 来自解析时的不可变快照；`service` 不强持有运行时.
+/// 即使旧 Router 的线程在清空绑定后迟到写入，当前 Router 身份校验也会拒绝该绑定.
+pub(crate) struct ServiceBinding {
+    router_id: u64,
+    generation: u64,
+    service: Weak<ServiceEntry>,
+}
+
+impl ServiceBinding {
+    /// 从同一路由快照创建绑定.
+    ///
+    /// 参数：`table` 是解析快照；`service` 是本次解析结果.
+    /// 返回值：带快照身份的弱引用.
+    fn new(table: &RouteTable, service: &Arc<ServiceEntry>) -> Self {
+        Self {
+            router_id: table.router_id,
+            generation: table.generation,
+            service: Arc::downgrade(service),
+        }
+    }
+
+    /// 校验身份并升级 service.
+    ///
+    /// 参数：`table` 是当前默认 Router 快照.
+    /// 返回值：身份一致且 service 仍存活时返回强引用.
+    fn upgrade(&self, table: &RouteTable) -> Option<Arc<ServiceEntry>> {
+        if self.router_id != table.router_id || self.generation != table.generation {
+            return None;
+        }
+        self.service.upgrade()
+    }
+}
+
+/// 读取并校验绑定槽.
+///
+/// 参数：`table` 是当前快照；`slot` 是 Logger/Handler 的绑定槽.
+/// 返回值：有效且仍存活的 service.
+fn bound_service(
+    table: &RouteTable,
+    slot: &ArcSwap<Option<ServiceBinding>>,
+) -> Option<Arc<ServiceEntry>> {
+    let binding = slot.load();
+    let service = binding.as_ref().as_ref()?.upgrade(table)?;
+    if service.is_active() {
+        Some(service)
+    } else {
+        None
+    }
+}
+
+/// 把解析结果写入绑定槽.
+///
+/// 参数：`table` 是解析快照；`service` 是解析结果；`slot` 是目标绑定槽.
+/// 返回值：无.
+fn store_binding(
+    table: &RouteTable,
+    service: &Arc<ServiceEntry>,
+    slot: &ArcSwap<Option<ServiceBinding>>,
+) {
+    slot.store(Arc::new(Some(ServiceBinding::new(table, service))));
+}
+
+/// 按名称解析 service，并复用身份匹配的绑定.
+///
+/// 参数：`name` 是 service 名/target；`slot` 是 Handler 绑定槽.
+/// 返回值：当前默认 Router 中的 service.
+/// 该函数供层级计划构建使用；绑定永远不能越过当前 Router 身份.
+#[cfg(feature = "python-hierarchy")]
+pub(crate) fn resolve_service_with_binding(
+    name: &str,
+    slot: &ArcSwap<Option<ServiceBinding>>,
+) -> Option<Arc<ServiceEntry>> {
+    let router = default_router()?;
+    router.with_table(|table| {
+        if let Some(service) = bound_service(table, slot) {
+            return Some(service);
+        }
+        let service = table
+            .names
+            .get(name)
+            .or_else(|| table.targets.get(name))
+            .cloned()
+            .or_else(|| crate::router::route_in(table, name))?;
+        store_binding(table, &service, slot);
+        Some(service)
+    })
 }
 
 /// 同步/异步 logger 门面.
@@ -96,10 +185,19 @@ pub struct Logger {
 
 /// `get_logger`/`get_handler` 使用的进程级名字注册表.
 ///
-/// 读路径用 `ArcSwap` 无锁；插入在短临界区内复制 map 后发布，保证同一名字只创建一个对象.
-static LOGGERS: OnceLock<ArcSwap<HashMap<String, Logger>>> = OnceLock::new();
-/// 注册表插入锁；只保护写入，不参与缓存命中.
-static LOGGERS_INSERT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// 分片 `RwLock`：命中只锁一个分片的读锁，插入只锁该分片写锁，不再复制整张 map.
+static LOGGERS: OnceLock<LoggerRegistry> = OnceLock::new();
+/// 注册表分片数；按名字哈希稳定映射，避免单热点名拖住所有插入.
+const REGISTRY_SHARDS: usize = 64;
+/// logger 名允许进入缓存的最大字节数.
+///
+/// 超长名字仍能创建 facade，但不进入进程级注册表，防止用户输入（URL、请求 ID）把名字表撑爆.
+pub const MAX_LOGGER_NAME_BYTES: usize = 1_024;
+/// logger 名允许进入缓存的最大层级段数（按 `.` 分隔）.
+///
+/// 层级解析会为每段创建父 facade；段数无界时单个名字就能产生 O(n) 个父对象和 O(n²) 的
+/// 字符串复制.超限名字退化为未缓存 facade，不再参与父链构建.
+pub const MAX_LOGGER_NAME_SEGMENTS: usize = 64;
 /// `FlareConfig::install` 注册的默认 router.
 ///
 /// 用 `Weak` 保存：guard drop 后自动失效，避免动态创建继续写已关闭的 service.
@@ -107,21 +205,143 @@ static LOGGERS_INSERT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static DEFAULT_ROUTER: OnceLock<ArcSwap<Option<Weak<Router>>>> = OnceLock::new();
 /// fork 子进程标记.
 ///
-/// 子进程可能继承已加锁的插入锁；插入失败时退化为未缓存 facade，避免子进程永久阻塞.
+/// 子进程可能继承已加锁的注册表分片；读写失败时退化为未缓存 facade，避免子进程永久阻塞.
 static FORKED_CHILD: AtomicBool = AtomicBool::new(false);
+
+/// 一个分片的 logger 名字表.
+struct RegistryShard {
+    /// 名字到 facade 的映射；只在分片锁内访问.
+    loggers: RwLock<HashMap<String, Logger>>,
+}
+
+/// 进程级名字注册表.
+///
+/// 字段：`shards` 是按名字哈希分片的 map；`len` 是全局已缓存数量，用于硬上限.
+/// 设计原因：全表复制插入在名字增长时是 O(n) 分配，注册表达到数万条后会成为 CPU 热点；
+/// 分片锁把插入成本限制在一个分片上，读路径仍接近无锁.
+/// 容量语义：`len` 的检查与插入不在同一个全局锁内，64 个分片并发首次插入时最多超额
+/// `REGISTRY_SHARDS - 1` 条；这是有意接受的近似上限，不引入第二级全局容量锁.超出部分只是缓存，
+/// 关闭/淘汰后自然回落，未缓存的名字仍返回未注册 facade.
+struct LoggerRegistry {
+    shards: Box<[RegistryShard]>,
+    len: AtomicUsize,
+}
+
+impl LoggerRegistry {
+    /// 创建空注册表.
+    ///
+    /// 参数：无；返回值：64 个空分片.
+    fn new() -> Self {
+        let shards = (0..REGISTRY_SHARDS)
+            .map(|_| RegistryShard {
+                loggers: RwLock::new(HashMap::new()),
+            })
+            .collect();
+        Self {
+            shards,
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    /// 返回名字所属分片.
+    ///
+    /// 参数：`name` 是 logger 名；返回值：FNV-1a 哈希后的稳定下标.
+    /// 不用默认 SipHash：名字是短 ASCII，FNV 更便宜且分布足够均匀.
+    fn shard(&self, name: &str) -> &RegistryShard {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in name.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        &self.shards[(hash as usize) % REGISTRY_SHARDS]
+    }
+
+    /// 查询已缓存 facade.
+    ///
+    /// 参数：`name` 是 logger 名；返回值：命中时克隆的 facade.
+    /// fork 子进程只尝试非阻塞读锁；继承锁被已消失线程持有时返回未命中，由调用方退化.
+    fn get(&self, name: &str) -> Option<Logger> {
+        let shard = self.shard(name);
+        if FORKED_CHILD.load(Ordering::Acquire) {
+            let Ok(guard) = shard.loggers.try_read() else {
+                return None;
+            };
+            return guard.get(name).cloned();
+        }
+        shard
+            .loggers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// 插入并返回缓存 facade.
+    ///
+    /// 参数：`name` 是 logger 名；返回值：`None` 表示容量已满或 fork 继承锁不可用.
+    /// 写锁内二次检查同名项，保证同一名字只创建一个对象；全局数量用原子计数.
+    fn insert(&self, name: &str) -> Option<Logger> {
+        let shard = self.shard(name);
+        let mut guard = if FORKED_CHILD.load(Ordering::Acquire) {
+            shard.loggers.try_write().ok()?
+        } else {
+            shard
+                .loggers
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        if let Some(existing) = guard.get(name) {
+            return Some(existing.clone());
+        }
+        if self.len.load(Ordering::Acquire) >= MAX_REGISTERED_LOGGERS {
+            return None;
+        }
+        let logger = Logger::new(name);
+        guard.insert(name.to_string(), logger.clone());
+        self.len.fetch_add(1, Ordering::AcqRel);
+        Some(logger)
+    }
+
+    /// 遍历所有已缓存 facade.
+    ///
+    /// 参数：`f` 对每个 facade 调用一次；返回值：无.
+    /// fork 子进程跳过不可用分片：绑定的 service 弱引用已由 fork 钩子统一失效.
+    fn for_each(&self, mut f: impl FnMut(&Logger)) {
+        for shard in self.shards.iter() {
+            if FORKED_CHILD.load(Ordering::Acquire) {
+                let Ok(guard) = shard.loggers.try_read() else {
+                    continue;
+                };
+                for logger in guard.values() {
+                    f(logger);
+                }
+            } else {
+                let guard = shard
+                    .loggers
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for logger in guard.values() {
+                    f(logger);
+                }
+            }
+        }
+    }
+}
 
 /// 返回全局注册表（懒初始化）.
 ///
 /// 参数：无；返回值：进程级名字表的共享引用.
-fn loggers() -> &'static ArcSwap<HashMap<String, Logger>> {
-    LOGGERS.get_or_init(|| ArcSwap::from_pointee(HashMap::new()))
+fn loggers() -> &'static LoggerRegistry {
+    LOGGERS.get_or_init(LoggerRegistry::new)
 }
 
-/// 返回注册表插入锁.
+/// 判断名字是否允许进入缓存.
 ///
-/// 参数：无；返回值：只用于串行化首次插入的锁.
-fn insert_lock() -> &'static Mutex<()> {
-    LOGGERS_INSERT_LOCK.get_or_init(|| Mutex::new(()))
+/// 参数：`name` 是 logger 名.
+/// 返回值：字节数与层级段数都在上限内时 true.
+/// 超限名字仍可创建未缓存 facade，只是不贡献注册表内存与父链复杂度.
+fn cacheable_logger_name(name: &str) -> bool {
+    name.len() <= MAX_LOGGER_NAME_BYTES && name.matches('.').count() < MAX_LOGGER_NAME_SEGMENTS
 }
 
 thread_local! {
@@ -247,50 +467,35 @@ pub const MAX_REGISTERED_LOGGERS: usize = 65_536;
 /// 查询/插入注册表.
 ///
 /// 参数：`name` 是 logger 名；返回值：缓存或未缓存的 facade.
-/// 命中路径只做 `ArcSwap` load + map lookup，不获取全局 mutex、不分配.
-/// 插入路径在短临界区内复制 map 后整体发布；fork 子进程拿不到插入锁时返回未缓存 facade.
+/// 命中路径只锁一个分片读锁，不分配.
+/// 超长名字、容量已满或 fork 子进程无法取得继承锁时返回未缓存 facade，保证不阻塞、不 panic.
 pub(crate) fn registered_logger(name: &str) -> Logger {
-    let registry = loggers();
-    if let Some(logger) = registry.load().get(name) {
-        return logger.clone();
-    }
-
-    let insert_guard = if FORKED_CHILD.load(Ordering::Acquire) {
-        match insert_lock().try_lock() {
-            Ok(guard) => guard,
-            Err(_) => return Logger::new(name),
-        }
-    } else {
-        insert_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    };
-
-    // 本线程等待锁期间，另一个线程可能已插入同名 logger.
-    if let Some(logger) = registry.load().get(name) {
-        return logger.clone();
-    }
-    let current = registry.load_full();
-    if current.len() >= MAX_REGISTERED_LOGGERS {
+    if !cacheable_logger_name(name) {
         return Logger::new(name);
     }
-    let logger = Logger::new(name);
-    let mut next = (*current).clone();
-    next.insert(name.to_string(), logger.clone());
-    registry.store(Arc::new(next));
-    drop(insert_guard);
-    logger
+    let registry = loggers();
+    if let Some(logger) = registry.get(name) {
+        return logger;
+    }
+    registry.insert(name).unwrap_or_else(|| Logger::new(name))
 }
 
 /// fork 子进程钩子：停止使用继承的注册表锁.
 ///
 /// 参数：无；返回值：无.
 /// 子进程应重新构建配置；如果继承锁可用，已有同名 facade 仍有效.
-/// 这里同时清空默认 router，防止子进程继续写父进程 service.
+/// 这里同时清空默认 router，防止子进程继续写父进程 service，并重置继承的资源预算与压缩槽计数.
+/// 继承 permit 的 Drop 由 epoch 守卫失效，不会破坏子进程的新预算.
+/// 重置动作只执行一次：重复调用若再次清零预算，会抹掉子进程已经创建的 writer/文件槽位.
 pub(crate) fn after_fork_child() {
-    FORKED_CHILD.store(true, Ordering::Release);
+    let first_call = !FORKED_CHILD.swap(true, Ordering::AcqRel);
     if let Some(slot) = DEFAULT_ROUTER.get() {
         slot.store(Arc::new(None));
+    }
+    if first_call {
+        crate::resource::reset_after_fork();
+        crate::engine::runtime::reset_process_queue_after_fork();
+        crate::engine::compress::reset_after_fork();
     }
     #[cfg(feature = "python-hierarchy")]
     crate::hierarchy::invalidate();
@@ -303,9 +508,7 @@ pub(crate) fn after_fork_child() {
 /// router 替换或 fork 子进程后，旧 service 弱引用不再代表当前路由.
 pub(crate) fn clear_all_bindings() {
     if let Some(registry) = LOGGERS.get() {
-        for logger in registry.load().values() {
-            logger.clear_binding();
-        }
+        registry.for_each(Logger::clear_binding);
     }
 }
 
@@ -314,10 +517,9 @@ pub(crate) fn clear_all_bindings() {
 /// 参数：`router` 是 `FlareConfig::install` 构建的 router；返回值：无.
 /// 用 `Weak` 保存；guard drop 后自动失效.
 /// 重复注册会替换前一个.
+/// fork 子进程重新构建配置后也必须能注册，否则子进程 facade 永远没有路由目标；
+/// 继承的服务绑定由本函数统一清空.
 pub(crate) fn register_default_router(router: Arc<Router>) {
-    if FORKED_CHILD.load(Ordering::Acquire) {
-        return;
-    }
     let slot = DEFAULT_ROUTER.get_or_init(|| ArcSwap::from_pointee(None));
     slot.store(Arc::new(Some(Arc::downgrade(&router))));
     #[cfg(feature = "python-hierarchy")]
@@ -335,16 +537,6 @@ fn default_router() -> Option<Arc<Router>> {
         .as_ref()
         .as_ref()
         .and_then(|weak| weak.upgrade())
-}
-
-/// 按名字解析 handler 目标 service.
-///
-/// 参数：`name` 是 service 名或 target.
-/// 返回值：精确名字/前缀路由命中的 service；没有默认 router 时 `None`.
-/// 该函数只用于 handler 重绑定，不在日志热路径调用.
-#[cfg(feature = "python-hierarchy")]
-pub(crate) fn resolve_service(name: &str) -> Option<Arc<ServiceEntry>> {
-    default_router().and_then(|router| router.find(name).or_else(|| router.route_name(name)))
 }
 
 /// 确保默认 router 中存在该 service.
@@ -509,43 +701,56 @@ impl Logger {
         Self::root().handlers()
     }
 
-    /// 返回当前 facade 缓存的 service.
+    /// 返回当前 facade 缓存且身份仍有效的 service.
     ///
     /// 参数：无.
-    /// 返回值：仍存活的 service；guard 已释放时返回 `None`.
+    /// 返回值：绑定与当前默认 Router 快照一致且仍存活时返回 service.
     fn bound_service(&self) -> Option<Arc<ServiceEntry>> {
-        self.inner
-            .service
-            .load()
-            .as_ref()
-            .as_ref()
-            .and_then(|weak| weak.upgrade())
+        let router = default_router()?;
+        router.with_table(|table| bound_service(table, &self.inner.service))
     }
 
-    /// 判断当前 facade 是否已有可用 service.
+    /// 判断当前 facade 是否有有效 service 绑定.
     ///
-    /// 参数：无；返回值：弱引用仍存活时为 true.
-    /// 只检查强引用计数，不 clone `Arc`，用于 get_logger 命中路径.
+    /// 参数：无；返回值：绑定身份与当前 Router 一致且强引用仍存活时为 true.
+    /// 不 clone `Arc`，用于 get_logger 命中路径.
     fn has_bound_service(&self) -> bool {
-        self.inner
-            .service
-            .load()
-            .as_ref()
-            .as_ref()
-            .is_some_and(|weak| weak.strong_count() > 0)
+        let Some(router) = default_router() else {
+            return false;
+        };
+        router.with_table(|table| {
+            let binding = self.inner.service.load();
+            binding.as_ref().as_ref().is_some_and(|binding| {
+                binding.router_id == table.router_id
+                    && binding.generation == table.generation
+                    && binding
+                        .service
+                        .upgrade()
+                        .is_some_and(|service| service.is_active())
+            })
+        })
     }
 
     /// 绑定当前 facade 到默认 router 中的 service.
     ///
     /// 参数：`name` 是 logger 名.
     /// 返回值：无；没有 router 或 service 时不写入绑定.
+    /// 绑定携带快照身份；与 clear_all_bindings 并发时，迟到写入也会在下次使用时被身份校验拒绝.
     fn bind_service(&self, name: &str) {
         if let Some(router) = default_router() {
-            if let Some(entry) = router.find(name) {
-                self.inner
-                    .service
-                    .store(Arc::new(Some(Arc::downgrade(&entry))));
-            }
+            router.with_table(|table| {
+                let entry = table
+                    .names
+                    .get(name)
+                    .or_else(|| table.targets.get(name))
+                    .cloned()
+                    .or_else(|| crate::router::route_in(table, name));
+                if let Some(entry) = entry {
+                    if entry.is_active() {
+                        store_binding(table, &entry, &self.inner.service);
+                    }
+                }
+            });
         }
     }
 
@@ -561,8 +766,20 @@ impl Logger {
     ///
     /// 参数：无；返回值：缓存的 service，或按默认 router 路由结果.
     pub(crate) fn resolved_service(&self) -> Option<Arc<ServiceEntry>> {
-        self.bound_service()
-            .or_else(|| default_router().and_then(|router| router.route_name(&self.inner.name)))
+        if let Some(service) = self.bound_service() {
+            return Some(service);
+        }
+        let router = default_router()?;
+        router.with_table(|table| {
+            let service = table
+                .names
+                .get(self.inner.name.as_ref())
+                .or_else(|| table.targets.get(self.inner.name.as_ref()))
+                .cloned()
+                .or_else(|| crate::router::route_in(table, self.inner.name.as_ref()))?;
+            store_binding(table, &service, &self.inner.service);
+            Some(service)
+        })
     }
 
     /// 返回层级状态（仅 `python-hierarchy`）.
@@ -1087,5 +1304,23 @@ mod tests {
         for handle in handles {
             assert!(first.is_same(&handle.join().unwrap()));
         }
+    }
+
+    /// 验证超长/超深名字不进入注册表缓存.
+    ///
+    /// 参数：无.
+    /// 断言：超过字节上限或段数上限的名字，两次查询返回不同 facade（未缓存）；
+    /// 正常名字仍返回同一对象，说明缓存路径未被误伤.
+    #[test]
+    fn overlong_logger_names_are_not_cached() {
+        let long = "x".repeat(MAX_LOGGER_NAME_BYTES + 1);
+        let deep = (0..=MAX_LOGGER_NAME_SEGMENTS)
+            .map(|index| format!("s{index}"))
+            .collect::<Vec<_>>()
+            .join(".");
+        assert!(!registered_logger(&long).is_same(&registered_logger(&long)));
+        assert!(!registered_logger(&deep).is_same(&registered_logger(&deep)));
+        let normal = registered_logger("cacheable-name");
+        assert!(normal.is_same(&registered_logger("cacheable-name")));
     }
 }
